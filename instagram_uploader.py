@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""
+Official Meta Instagram Graph API Resumable Reels Uploader.
+Uploads local MP4 reels directly to Meta's rupload.facebook.com endpoint (no external hosting needed),
+polls processing status until FINISHED, and publishes the Reel with caption.
+
+Required environment variables:
+  IG_USER_ID       - Instagram Business Account ID (numeric)
+  IG_ACCESS_TOKEN  - Meta Graph API Access Token with instagram_basic & instagram_content_publish
+Optional:
+  IG_API_VERSION   - Graph API version (default: v25.0)
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_API_VERSION = os.environ.get("IG_API_VERSION", "v25.0")
+
+
+class InstagramAPIError(RuntimeError):
+    pass
+
+
+def api_request(url: str, method: str = "GET", data: bytes | None = None, headers: dict | None = None, timeout: int = 120) -> dict:
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise InstagramAPIError(f"HTTP {e.code} on {method} {url}: {err_body}") from e
+    except urllib.error.URLError as e:
+        raise InstagramAPIError(f"Network error on {method} {url}: {e}") from e
+
+
+def check_publishing_limit(ig_user_id: str, token: str, api_version: str = DEFAULT_API_VERSION) -> dict:
+    params = urllib.parse.urlencode({
+        "fields": "config,quota_usage",
+        "access_token": token,
+    })
+    url = f"https://graph.facebook.com/{api_version}/{ig_user_id}/content_publishing_limit?{params}"
+    return api_request(url)
+
+
+def create_resumable_reel_container(
+    ig_user_id: str,
+    token: str,
+    caption: str,
+    share_to_feed: bool = True,
+    audio_name: str = "Islamic Background Tune",
+    api_version: str = DEFAULT_API_VERSION,
+) -> tuple[str, str]:
+    """Step 1: Initialize resumable REELS container on graph.facebook.com."""
+    url = f"https://graph.facebook.com/{api_version}/{ig_user_id}/media"
+    payload = urllib.parse.urlencode({
+        "media_type": "REELS",
+        "upload_type": "resumable",
+        "caption": caption,
+        "share_to_feed": "true" if share_to_feed else "false",
+        "audio_name": audio_name,
+        "access_token": token,
+    }).encode("utf-8")
+    res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    container_id = res.get("id")
+    upload_uri = res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{api_version}/{container_id}"
+    if not container_id:
+        raise InstagramAPIError(f"Failed to create container: {res}")
+    return container_id, upload_uri
+
+
+def upload_video_binary(upload_uri: str, token: str, video_path: Path) -> dict:
+    """Step 2: Upload raw MP4 binary directly to Meta rupload.facebook.com."""
+    video_bytes = video_path.read_bytes()
+    headers = {
+        "Authorization": f"OAuth {token}",
+        "offset": "0",
+        "file_size": str(len(video_bytes)),
+        "Content-Type": "application/octet-stream",
+    }
+    return api_request(upload_uri, method="POST", data=video_bytes, headers=headers, timeout=300)
+
+
+def wait_for_container_ready(
+    container_id: str,
+    token: str,
+    api_version: str = DEFAULT_API_VERSION,
+    max_wait_sec: int = 300,
+) -> dict:
+    """Step 3: Poll container processing status until FINISHED."""
+    start = time.time()
+    delay = 5
+    while time.time() - start < max_wait_sec:
+        params = urllib.parse.urlencode({
+            "fields": "status_code,status",
+            "access_token": token,
+        })
+        url = f"https://graph.facebook.com/{api_version}/{container_id}?{params}"
+        res = api_request(url)
+        code = res.get("status_code", "")
+        print(f"  Container {container_id} status: {code}")
+        if code == "FINISHED":
+            return res
+        if code in ("ERROR", "EXPIRED"):
+            raise InstagramAPIError(f"Container processing failed: {res}")
+        time.sleep(delay)
+        delay = min(15, delay + 2)
+    raise InstagramAPIError(f"Timed out after {max_wait_sec}s waiting for container {container_id}")
+
+
+def publish_container(ig_user_id: str, token: str, container_id: str, api_version: str = DEFAULT_API_VERSION) -> str:
+    """Step 4: Publish the processed Reel container."""
+    url = f"https://graph.facebook.com/{api_version}/{ig_user_id}/media_publish"
+    payload = urllib.parse.urlencode({
+        "creation_id": container_id,
+        "access_token": token,
+    }).encode("utf-8")
+    res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    media_id = res.get("id")
+    if not media_id:
+        raise InstagramAPIError(f"Failed to publish container {container_id}: {res}")
+    return media_id
+
+
+def upload_reel(
+    video_path: Path,
+    caption: str,
+    ig_user_id: str | None = None,
+    token: str | None = None,
+    share_to_feed: bool = True,
+    audio_name: str = "Islamic Background Tune",
+    api_version: str = DEFAULT_API_VERSION,
+) -> dict:
+    ig_user_id = (ig_user_id or os.environ.get("IG_USER_ID", "")).strip()
+    token = (token or os.environ.get("IG_ACCESS_TOKEN", "")).strip()
+
+    if not ig_user_id or not token:
+        raise InstagramAPIError("Missing IG_USER_ID or IG_ACCESS_TOKEN environment variable.")
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
+
+    # Check daily publishing limit first
+    try:
+        limit_info = check_publishing_limit(ig_user_id, token, api_version)
+        data = (limit_info.get("data") or [{}])[0]
+        used = data.get("quota_usage", 0)
+        total = data.get("config", {}).get("quota_total", 100)
+        print(f"Instagram 24h publishing quota: {used}/{total}")
+        if total and used >= total:
+            raise InstagramAPIError(f"Daily Instagram publishing quota reached ({used}/{total}).")
+    except InstagramAPIError as e:
+        print(f"Warning: could not check publishing limit ({e}); continuing...")
+
+    print(f"1/4 Creating resumable REELS container for {video_path.name}...")
+    container_id, upload_uri = create_resumable_reel_container(
+        ig_user_id=ig_user_id,
+        token=token,
+        caption=caption,
+        share_to_feed=share_to_feed,
+        audio_name=audio_name,
+        api_version=api_version,
+    )
+    print(f"  Container ID: {container_id}")
+
+    print(f"2/4 Uploading {video_path.stat().st_size / (1024 * 1024):.2f} MB binary to Meta...")
+    up_res = upload_video_binary(upload_uri, token, video_path)
+    print(f"  Upload response: {up_res}")
+
+    print("3/4 Waiting for Meta video processing...")
+    wait_for_container_ready(container_id, token, api_version)
+
+    print("4/4 Publishing Reel...")
+    media_id = publish_container(ig_user_id, token, container_id, api_version)
+    print(f"Published! Instagram Media ID: {media_id}")
+    return {"container_id": container_id, "media_id": media_id}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Upload an MP4 Reel to Instagram via Meta Graph API")
+    parser.add_argument("--video", required=True, help="Path to 9:16 MP4 video")
+    parser.add_argument("--caption-file", default="", help="Path to UTF-8 caption text file")
+    parser.add_argument("--caption", default="", help="Direct caption text")
+    parser.add_argument("--audio-name", default="Islamic Background Tune", help="Original audio label")
+    parser.add_argument("--dry-run", action="store_true", help="Validate inputs without calling Meta API")
+    args = parser.parse_args()
+
+    video_path = Path(args.video)
+    caption = Path(args.caption_file).read_text(encoding="utf-8").strip() if args.caption_file else args.caption
+
+    if args.dry_run:
+        if not video_path.exists():
+            raise FileNotFoundError(video_path)
+        print(f"[DRY RUN] Would upload {video_path} ({video_path.stat().st_size / (1024*1024):.2f} MB)")
+        print(f"[DRY RUN] Caption ({len(caption)} chars):\n{caption[:200]}...")
+        return
+
+    res = upload_reel(video_path=video_path, caption=caption, audio_name=args.audio_name)
+    print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()

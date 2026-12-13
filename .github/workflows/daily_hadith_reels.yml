@@ -1,0 +1,102 @@
+name: Daily Islamic Hadith Reels (10/day)
+
+on:
+  schedule:
+    # 10 reels/day spaced across Bangladesh peak hours (BST = UTC+6)
+    - cron: '0 1 * * *'     # 07:00 AM BST
+    - cron: '0 3 * * *'     # 09:00 AM BST
+    - cron: '0 5 * * *'     # 11:00 AM BST
+    - cron: '0 7 * * *'     # 01:00 PM BST
+    - cron: '0 9 * * *'     # 03:00 PM BST
+    - cron: '0 11 * * *'    # 05:00 PM BST
+    - cron: '30 12 * * *'   # 06:30 PM BST
+    - cron: '0 14 * * *'    # 08:00 PM BST
+    - cron: '30 15 * * *'   # 09:30 PM BST
+    - cron: '0 17 * * *'    # 11:00 PM BST
+
+  workflow_dispatch:
+    inputs:
+      count:
+        description: 'Number of reels to generate in this run (1–10)'
+        required: false
+        default: '1'
+      dry_run:
+        description: 'Test render only (do NOT upload to Instagram)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-hadith-reels
+  cancel-in-progress: false
+
+jobs:
+  generate-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install ffmpeg and Arabic/Bangla fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-hosny-amiri fonts-noto-core fonts-beng-extra
+          fc-cache -f
+
+      - name: Cache Hadith API JSON editions
+        uses: actions/cache@v4
+        with:
+          path: cache/hadith_api
+          key: hadith-api-bukhari-v1
+
+      - name: Generate and publish Hadith Reel(s)
+        env:
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_HANDLE: ${{ vars.IG_HANDLE }}
+        run: |
+          COUNT="${{ github.event.inputs.count || '1' }}"
+          DRY_RUN="${{ github.event.inputs.dry_run || 'false' }}"
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 -u daily_runner.py --count "$COUNT" --dry-run
+          else
+            python3 -u daily_runner.py --count "$COUNT"
+          fi
+
+      - name: Upload preview artifact on dry-run
+        if: ${{ github.event.inputs.dry_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hadith-reel-preview-${{ github.run_number }}
+          path: |
+            output/*.mp4
+            output/*_cover.png
+            output/*_caption.txt
+          retention-days: 7
+
+      - name: Commit updated posted Hadith history
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/posted_hadiths.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: record published Hadith reel [skip ci]"
+            git pull --rebase origin main || git pull --rebase
+            git push
+          fi
