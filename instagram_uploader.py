@@ -41,39 +41,90 @@ def api_request(url: str, method: str = "GET", data: bytes | None = None, header
         raise InstagramAPIError(f"Network error on {method} {url}: {e}") from e
 
 
+_DETECTED_HOST: str | None = None
+
+
 def get_graph_host(token: str) -> str:
     """Use graph.instagram.com for Instagram Login tokens (IG...) and graph.facebook.com for Facebook tokens (EAA...)."""
     override = os.environ.get("IG_GRAPH_HOST", "").strip()
     if override:
         return override.rstrip("/")
+    if _DETECTED_HOST:
+        return _DETECTED_HOST
     if token.startswith("IG"):
         return "https://graph.instagram.com"
     return "https://graph.facebook.com"
 
 
 def resolve_ig_user_id(token: str, api_version: str = DEFAULT_API_VERSION) -> str:
-    """Automatically look up the Instagram Professional Account ID from the token."""
-    host = get_graph_host(token)
-    if host == "https://graph.instagram.com":
+    """Automatically look up the Instagram Professional Account ID from any Meta token type."""
+    global _DETECTED_HOST
+    diagnostics = []
+
+    # 1. Try Instagram Login API (graph.instagram.com/me) if token starts with IG
+    if token.startswith("IG"):
         params = urllib.parse.urlencode({"fields": "user_id,id,username", "access_token": token})
-        res = api_request(f"{host}/{api_version}/me?{params}")
+        res = api_request(f"https://graph.instagram.com/{api_version}/me?{params}")
         uid = str(res.get("user_id") or res.get("id") or "").strip()
         if uid:
-            print(f"Auto-detected Instagram account: @{res.get('username', '?')} (ID: {uid})")
+            _DETECTED_HOST = "https://graph.instagram.com"
+            print(f"Auto-detected Instagram account via graph.instagram.com: @{res.get('username', '?')} (ID: {uid})")
             return uid
-        raise InstagramAPIError(f"Could not auto-detect IG_USER_ID from /me: {res}")
+        diagnostics.append(f"graph.instagram.com/me returned keys={list(res.keys())}")
 
-    # Facebook Graph token: look up linked Instagram Business account via /me/accounts
-    params = urllib.parse.urlencode({"fields": "name,instagram_business_account", "access_token": token})
-    res = api_request(f"{host}/{api_version}/me/accounts?{params}")
-    for page in res.get("data", []):
-        ig_acc = page.get("instagram_business_account") or {}
+    # 2. Try Facebook User/System User token: /me/accounts
+    try:
+        params = urllib.parse.urlencode({
+            "fields": "id,name,instagram_business_account,connected_instagram_account",
+            "access_token": token,
+        })
+        res = api_request(f"https://graph.facebook.com/{api_version}/me/accounts?{params}")
+        pages = res.get("data", [])
+        for page in pages:
+            ig_acc = page.get("instagram_business_account") or page.get("connected_instagram_account") or {}
+            if ig_acc.get("id"):
+                uid = str(ig_acc["id"])
+                _DETECTED_HOST = "https://graph.facebook.com"
+                print(f"Auto-detected Instagram account via Page '{page.get('name', '?')}' (ID: {uid})")
+                return uid
+        page_names = [p.get("name", "?") for p in pages]
+        diagnostics.append(f"/me/accounts found {len(pages)} page(s) {page_names}, none with linked Instagram Business/Creator account")
+    except InstagramAPIError as e:
+        diagnostics.append(f"/me/accounts failed: {e}")
+
+    # 3. Try Facebook Page Access Token directly: /me?fields=instagram_business_account
+    try:
+        params = urllib.parse.urlencode({
+            "fields": "id,name,instagram_business_account,connected_instagram_account",
+            "access_token": token,
+        })
+        me = api_request(f"https://graph.facebook.com/{api_version}/me?{params}")
+        ig_acc = me.get("instagram_business_account") or me.get("connected_instagram_account") or {}
         if ig_acc.get("id"):
             uid = str(ig_acc["id"])
-            print(f"Auto-detected Instagram Business account via Page '{page.get('name', '?')}' (ID: {uid})")
+            _DETECTED_HOST = "https://graph.facebook.com"
+            print(f"Auto-detected Instagram account via Page token '{me.get('name', '?')}' (ID: {uid})")
             return uid
+        diagnostics.append(f"graph.facebook.com/me returned id={me.get('id')} name={me.get('name')!r}, no instagram_business_account")
+    except InstagramAPIError as e:
+        diagnostics.append(f"graph.facebook.com/me failed: {e}")
+
+    # 4. Fallback: try graph.instagram.com/me even if token didn't start with IG
+    if not token.startswith("IG"):
+        try:
+            params = urllib.parse.urlencode({"fields": "user_id,id,username", "access_token": token})
+            res = api_request(f"https://graph.instagram.com/{api_version}/me?{params}")
+            uid = str(res.get("user_id") or res.get("id") or "").strip()
+            if uid:
+                _DETECTED_HOST = "https://graph.instagram.com"
+                print(f"Auto-detected Instagram account via graph.instagram.com: @{res.get('username', '?')} (ID: {uid})")
+                return uid
+        except InstagramAPIError as e:
+            diagnostics.append(f"graph.instagram.com/me fallback failed: {e}")
+
+    token_hint = f"prefix={token[:3]}... len={len(token)}"
     raise InstagramAPIError(
-        "Could not auto-detect IG_USER_ID. Please set IG_USER_ID secret or link an Instagram Business account."
+        f"Could not auto-detect IG_USER_ID ({token_hint}). Diagnostics: " + " | ".join(diagnostics)
     )
 
 
