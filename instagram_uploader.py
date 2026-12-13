@@ -109,6 +109,32 @@ def resolve_ig_user_id(token: str, api_version: str = DEFAULT_API_VERSION) -> st
     except InstagramAPIError as e:
         diagnostics.append(f"graph.facebook.com/me failed: {e}")
 
+    # 3b. Try Business Portfolio / System User assets: /me/businesses
+    try:
+        params = urllib.parse.urlencode({
+            "fields": "id,name,instagram_accounts{id,username},owned_instagram_accounts{id,username},owned_pages{id,name,instagram_business_account,connected_instagram_account}",
+            "access_token": token,
+        })
+        biz_res = api_request(f"https://graph.facebook.com/{api_version}/me/businesses?{params}")
+        for biz in biz_res.get("data", []):
+            for key in ("instagram_accounts", "owned_instagram_accounts"):
+                for ig in (biz.get(key) or {}).get("data", []):
+                    if ig.get("id"):
+                        uid = str(ig["id"])
+                        _DETECTED_HOST = "https://graph.facebook.com"
+                        print(f"Auto-detected Instagram account via Business '{biz.get('name', '?')}': @{ig.get('username', '?')} (ID: {uid})")
+                        return uid
+            for page in (biz.get("owned_pages") or {}).get("data", []):
+                ig_acc = page.get("instagram_business_account") or page.get("connected_instagram_account") or {}
+                if ig_acc.get("id"):
+                    uid = str(ig_acc["id"])
+                    _DETECTED_HOST = "https://graph.facebook.com"
+                    print(f"Auto-detected Instagram account via Business Page '{page.get('name', '?')}' (ID: {uid})")
+                    return uid
+        diagnostics.append(f"/me/businesses returned {len(biz_res.get('data', []))} business(es)")
+    except InstagramAPIError as e:
+        diagnostics.append(f"/me/businesses failed: {e}")
+
     # 4. Fallback: try graph.instagram.com/me even if token didn't start with IG
     if not token.startswith("IG"):
         try:
