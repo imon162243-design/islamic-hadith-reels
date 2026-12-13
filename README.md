@@ -11,44 +11,34 @@ Automatically creates **10 short (14–17s) Sahih Hadith Reels every day** in **
 
 ---
 
-## One-Time Instagram Setup (5–10 Minutes)
+## One-Time Instagram Setup (~3 Minutes — Easiest Method)
 
-Instagram's official API requires a free **Instagram Business Account** linked to a **Facebook Page** and a **Meta Access Token**:
+You only need **ONE secret (`IG_ACCESS_TOKEN`)** — `IG_USER_ID` is automatically detected from your token!
 
-### Step 1 — Switch to an Instagram Business Account (Free)
-1. Open the Instagram app → **Settings & Privacy** → **Account type and tools** → **Switch to professional account** → choose **Business**.
-2. Link your Instagram Business account to a **Facebook Page** (**Settings** → **Business tools** → **Connect a Facebook Page**).
+### Step 1 — Make sure your Instagram account is Professional & Public (Free)
+1. In the Instagram app: **Settings & Privacy → Account type and tools → Switch to professional account** (choose **Business** or **Creator**).
+2. Make sure **Account privacy** is set to **Public** (not Private).
 
-### Step 2 — Create a Meta App & Never-Expiring Token
-1. Go to [developers.facebook.com/apps](https://developers.facebook.com/apps/) → **Create App** → choose **Other** → **Business**.
-2. Add the **Instagram Graph API** product to your app.
-3. Open **Meta Business Suite** → **Business Settings** → **Users → System Users**:
-   - Create a System User (Role: **Admin**).
-   - Click **Assign Assets** → grant full access to your **App**, **Facebook Page**, and **Instagram Account**.
-   - Click **Generate New Token** → select your App → enable:
-     - `instagram_basic`
-     - `instagram_content_publish`
-     - `pages_show_list`
-     - `pages_read_engagement`
-   - Copy the generated **Access Token** (System User tokens do not expire every 60 days!).
+### Step 2 — Generate your `IG_ACCESS_TOKEN` on Meta for Developers
+1. Go to [developers.facebook.com/apps](https://developers.facebook.com/apps/) (log in with Facebook and click **Get Started** if it's your first time).
+2. Click **Create App**:
+   - **Use case**: choose **Other** (or **Manage messaging & content on Instagram** if shown).
+   - **App type**: choose **Business** → enter any app name (e.g., `Hadith Reels Bot`) → **Create App**.
+3. Inside your App Dashboard, find **Instagram** and click **Set up**.
+4. In the left sidebar, click **Instagram → API setup with Instagram login**.
+5. Under **1. Generate access tokens**:
+   - Click **Add account** (if asked, first add your Instagram username under **App roles → Roles → Add People → Instagram Tester**, then accept the invite in your Instagram app under **Settings → Website permissions → Apps and websites → Tester Invites**).
+   - Click **Generate token** next to your Instagram account → log into Instagram → click **Allow**.
+   - Check **"I understand"** and **Copy** the token (it starts with `IG...` and is valid for 60 days; just click **Generate token** again every ~55 days to renew).
 
-### Step 3 — Get Your `IG_USER_ID`
-Run this URL in your browser (or Meta Graph API Explorer) replacing `<YOUR_TOKEN>`:
-```
-https://graph.facebook.com/v25.0/me/accounts?fields=name,instagram_business_account&access_token=<YOUR_TOKEN>
-```
-Copy the numeric `id` inside `"instagram_business_account": { "id": "1784..." }` — that is your **`IG_USER_ID`**.
-
-### Step 4 — Add GitHub Secrets & Test!
-1. Open your GitHub repository → **Settings** → **Secrets and variables** → **Actions**.
-2. Under **Secrets**, add two repository secrets:
-   - `IG_USER_ID` → your numeric Instagram Business Account ID (`1784...`)
-   - `IG_ACCESS_TOKEN` → your Meta System User Access Token
-3. *(Optional)* Under **Variables**, add:
-   - `IG_HANDLE` → your `@username` watermark (e.g., `@dailyhadithbd`)
-4. Go to the **Actions** tab → **Daily Islamic Hadith Reels (10/day)** → **Run workflow**:
-   - First test with `dry_run = true` (renders a preview MP4 artifact without posting).
-   - Once happy, run once with `dry_run = false` to verify live Instagram posting — after that, the 10x/day schedule runs automatically!
+### Step 3 — Paste `IG_ACCESS_TOKEN` into GitHub Secrets & Test!
+1. Open your GitHub repo → **Settings → Secrets and variables → Actions**.
+2. Under **Secrets**, click **New repository secret**:
+   - Name: `IG_ACCESS_TOKEN`
+   - Secret: paste your copied `IG...` token (no quotes or spaces)
+   *(You do NOT need to add `IG_USER_ID` — the uploader auto-detects it from your token!)*
+3. *(Optional)* Under **Variables**, add `IG_HANDLE` (e.g., `@yourpage`) for a watermark.
+4. Go to the **Actions** tab → **Daily Islamic Hadith Reels (10/day)** → **Run workflow** with `dry_run = false` to publish your first live Reel!
 
 ---
 

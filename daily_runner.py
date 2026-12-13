@@ -120,9 +120,8 @@ def main():
     state = load_posted_state()
     base_idx = len(state.get("posted", []))
 
-    # Automatically fall back to dry-run if secrets are not configured and user didn't force live failure
-    if not args.dry_run and (not os.environ.get("IG_USER_ID") or not os.environ.get("IG_ACCESS_TOKEN")):
-        print("ERROR: IG_USER_ID and IG_ACCESS_TOKEN must be set as environment variables / GitHub Secrets for live upload.")
+    if not args.dry_run and not os.environ.get("IG_ACCESS_TOKEN"):
+        print("ERROR: IG_ACCESS_TOKEN must be set as an environment variable / GitHub Secret for live upload.")
         print("Tip: Run with --dry-run to test rendering without Instagram credentials.")
         sys.exit(1)
 

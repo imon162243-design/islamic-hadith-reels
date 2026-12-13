@@ -41,12 +41,49 @@ def api_request(url: str, method: str = "GET", data: bytes | None = None, header
         raise InstagramAPIError(f"Network error on {method} {url}: {e}") from e
 
 
+def get_graph_host(token: str) -> str:
+    """Use graph.instagram.com for Instagram Login tokens (IG...) and graph.facebook.com for Facebook tokens (EAA...)."""
+    override = os.environ.get("IG_GRAPH_HOST", "").strip()
+    if override:
+        return override.rstrip("/")
+    if token.startswith("IG"):
+        return "https://graph.instagram.com"
+    return "https://graph.facebook.com"
+
+
+def resolve_ig_user_id(token: str, api_version: str = DEFAULT_API_VERSION) -> str:
+    """Automatically look up the Instagram Professional Account ID from the token."""
+    host = get_graph_host(token)
+    if host == "https://graph.instagram.com":
+        params = urllib.parse.urlencode({"fields": "user_id,id,username", "access_token": token})
+        res = api_request(f"{host}/{api_version}/me?{params}")
+        uid = str(res.get("user_id") or res.get("id") or "").strip()
+        if uid:
+            print(f"Auto-detected Instagram account: @{res.get('username', '?')} (ID: {uid})")
+            return uid
+        raise InstagramAPIError(f"Could not auto-detect IG_USER_ID from /me: {res}")
+
+    # Facebook Graph token: look up linked Instagram Business account via /me/accounts
+    params = urllib.parse.urlencode({"fields": "name,instagram_business_account", "access_token": token})
+    res = api_request(f"{host}/{api_version}/me/accounts?{params}")
+    for page in res.get("data", []):
+        ig_acc = page.get("instagram_business_account") or {}
+        if ig_acc.get("id"):
+            uid = str(ig_acc["id"])
+            print(f"Auto-detected Instagram Business account via Page '{page.get('name', '?')}' (ID: {uid})")
+            return uid
+    raise InstagramAPIError(
+        "Could not auto-detect IG_USER_ID. Please set IG_USER_ID secret or link an Instagram Business account."
+    )
+
+
 def check_publishing_limit(ig_user_id: str, token: str, api_version: str = DEFAULT_API_VERSION) -> dict:
+    host = get_graph_host(token)
     params = urllib.parse.urlencode({
         "fields": "config,quota_usage",
         "access_token": token,
     })
-    url = f"https://graph.facebook.com/{api_version}/{ig_user_id}/content_publishing_limit?{params}"
+    url = f"{host}/{api_version}/{ig_user_id}/content_publishing_limit?{params}"
     return api_request(url)
 
 
@@ -58,8 +95,9 @@ def create_resumable_reel_container(
     audio_name: str = "Islamic Background Tune",
     api_version: str = DEFAULT_API_VERSION,
 ) -> tuple[str, str]:
-    """Step 1: Initialize resumable REELS container on graph.facebook.com."""
-    url = f"https://graph.facebook.com/{api_version}/{ig_user_id}/media"
+    """Step 1: Initialize resumable REELS container."""
+    host = get_graph_host(token)
+    url = f"{host}/{api_version}/{ig_user_id}/media"
     payload = urllib.parse.urlencode({
         "media_type": "REELS",
         "upload_type": "resumable",
@@ -95,6 +133,7 @@ def wait_for_container_ready(
     max_wait_sec: int = 300,
 ) -> dict:
     """Step 3: Poll container processing status until FINISHED."""
+    host = get_graph_host(token)
     start = time.time()
     delay = 5
     while time.time() - start < max_wait_sec:
@@ -102,7 +141,7 @@ def wait_for_container_ready(
             "fields": "status_code,status",
             "access_token": token,
         })
-        url = f"https://graph.facebook.com/{api_version}/{container_id}?{params}"
+        url = f"{host}/{api_version}/{container_id}?{params}"
         res = api_request(url)
         code = res.get("status_code", "")
         print(f"  Container {container_id} status: {code}")
@@ -117,7 +156,8 @@ def wait_for_container_ready(
 
 def publish_container(ig_user_id: str, token: str, container_id: str, api_version: str = DEFAULT_API_VERSION) -> str:
     """Step 4: Publish the processed Reel container."""
-    url = f"https://graph.facebook.com/{api_version}/{ig_user_id}/media_publish"
+    host = get_graph_host(token)
+    url = f"{host}/{api_version}/{ig_user_id}/media_publish"
     payload = urllib.parse.urlencode({
         "creation_id": container_id,
         "access_token": token,
@@ -138,13 +178,16 @@ def upload_reel(
     audio_name: str = "Islamic Background Tune",
     api_version: str = DEFAULT_API_VERSION,
 ) -> dict:
-    ig_user_id = (ig_user_id or os.environ.get("IG_USER_ID", "")).strip()
     token = (token or os.environ.get("IG_ACCESS_TOKEN", "")).strip()
+    ig_user_id = (ig_user_id or os.environ.get("IG_USER_ID", "")).strip()
 
-    if not ig_user_id or not token:
-        raise InstagramAPIError("Missing IG_USER_ID or IG_ACCESS_TOKEN environment variable.")
+    if not token:
+        raise InstagramAPIError("Missing IG_ACCESS_TOKEN environment variable.")
     if not video_path.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
+
+    if not ig_user_id or ig_user_id.lower() == "me":
+        ig_user_id = resolve_ig_user_id(token, api_version)
 
     # Check daily publishing limit first
     try:
@@ -158,7 +201,7 @@ def upload_reel(
     except InstagramAPIError as e:
         print(f"Warning: could not check publishing limit ({e}); continuing...")
 
-    print(f"1/4 Creating resumable REELS container for {video_path.name}...")
+    print(f"1/4 Creating resumable REELS container on {get_graph_host(token)} for {video_path.name}...")
     container_id, upload_uri = create_resumable_reel_container(
         ig_user_id=ig_user_id,
         token=token,
