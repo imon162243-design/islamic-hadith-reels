@@ -341,6 +341,90 @@ def upload_temp_github_release_asset(video_path: Path) -> tuple[str, str] | None
             tmp_copy.unlink()
 
 
+def prune_old_temp_release_assets(max_age_sec: int = 7200):
+    """Remove temp-upload release assets older than max_age_sec (default 2h) so Meta/Make always has time to fetch."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        return
+    import subprocess
+    res = subprocess.run(
+        ["gh", "release", "view", "temp-upload", "-R", repo, "--json", "assets"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+    now = int(time.time())
+    try:
+        assets = json.loads(res.stdout).get("assets", [])
+    except json.JSONDecodeError:
+        return
+    for asset in assets:
+        name = asset.get("name", "")
+        prefix = name.split("_", 1)[0]
+        if prefix.isdigit() and (now - int(prefix)) > max_age_sec:
+            subprocess.run(
+                ["gh", "release", "delete-asset", "temp-upload", name, "-R", repo, "-y"],
+                capture_output=True,
+                text=True,
+            )
+
+
+def upload_via_webhook(
+    video_path: Path,
+    caption: str,
+    webhook_url: str,
+    hadith_id: str = "",
+    source: str = "",
+) -> dict:
+    """
+    Publish Reel through a Make.com (or Zapier/n8n) Custom Webhook.
+    Hosts the MP4 temporarily on the repo's rolling 'temp-upload' GitHub Release
+    (kept for 2 hours so Make + Instagram finish downloading cleanly).
+    """
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
+
+    print(f"1/2 Hosting {video_path.name} ({video_path.stat().st_size / (1024 * 1024):.2f} MB) on temporary public URL...")
+    uploaded = upload_temp_github_release_asset(video_path)
+    if not uploaded:
+        raise InstagramAPIError(
+            "Cannot host temporary video_url: GITHUB_REPOSITORY and GH_TOKEN must be set (automatic in GitHub Actions)."
+        )
+    public_url, asset_name = uploaded
+    print(f"  Public video_url: {public_url}")
+
+    payload = json.dumps({
+        "video_url": public_url,
+        "caption": caption,
+        "hadith_id": hadith_id,
+        "source": source,
+        "filename": video_path.name,
+    }, ensure_ascii=False).encode("utf-8")
+
+    print("2/2 Sending Reel payload to Make.com webhook...")
+    req = urllib.request.Request(
+        webhook_url.strip(),
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "IslamicHadithReelsBot/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            status = resp.status
+            body = resp.read().decode("utf-8", errors="replace").strip()
+            print(f"  Webhook HTTP {status}: {body[:200]}")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise InstagramAPIError(f"Webhook HTTP {e.code}: {err_body}") from e
+    except urllib.error.URLError as e:
+        raise InstagramAPIError(f"Webhook network error: {e}") from e
+
+    # Prune old temp assets from earlier runs (keeps current asset alive for 2h)
+    prune_old_temp_release_assets(max_age_sec=7200)
+    return {"webhook_status": status, "video_url": public_url, "asset_name": asset_name, "media_id": f"make:{asset_name}"}
+
+
 def delete_temp_github_release_asset(asset_name: str):
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     if not repo or not asset_name:

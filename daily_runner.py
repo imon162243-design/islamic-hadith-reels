@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from hadith_pool import load_posted_state, pick_next_hadith, save_posted_state
-from instagram_uploader import upload_reel
+from instagram_uploader import upload_reel, upload_via_webhook
 
 BASE_DIR = Path(__file__).resolve().parent
 SCENES_DIR = BASE_DIR / "assets" / "scenes"
@@ -90,11 +90,21 @@ def run_one(index: int, dry_run: bool, handle: str) -> dict:
         print(f"[DRY RUN] Skipping Instagram upload for {video_path.name}")
         return record
 
-    res = upload_reel(
-        video_path=video_path,
-        caption=caption,
-        audio_name="Islamic Background Tune",
-    )
+    webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+    if webhook_url:
+        res = upload_via_webhook(
+            video_path=video_path,
+            caption=caption,
+            webhook_url=webhook_url,
+            hadith_id=hadith["id"],
+            source=hadith["source_en"],
+        )
+    else:
+        res = upload_reel(
+            video_path=video_path,
+            caption=caption,
+            audio_name="Islamic Background Tune",
+        )
     record["media_id"] = res.get("media_id")
     record["container_id"] = res.get("container_id")
 
@@ -120,9 +130,9 @@ def main():
     state = load_posted_state()
     base_idx = len(state.get("posted", []))
 
-    if not args.dry_run and not os.environ.get("IG_ACCESS_TOKEN"):
-        print("ERROR: IG_ACCESS_TOKEN must be set as an environment variable / GitHub Secret for live upload.")
-        print("Tip: Run with --dry-run to test rendering without Instagram credentials.")
+    if not args.dry_run and not os.environ.get("MAKE_WEBHOOK_URL") and not os.environ.get("IG_ACCESS_TOKEN"):
+        print("ERROR: Set MAKE_WEBHOOK_URL (recommended) or IG_ACCESS_TOKEN in GitHub Secrets for live upload.")
+        print("Tip: Run with --dry-run to test rendering without credentials.")
         sys.exit(1)
 
     results = []
