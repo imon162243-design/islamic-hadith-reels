@@ -281,6 +281,103 @@ def publish_container(ig_user_id: str, token: str, container_id: str, api_versio
     return media_id
 
 
+def log_token_permissions(token: str, api_version: str = DEFAULT_API_VERSION) -> list[str]:
+    """Safely log permission names granted to the token (never logs token value)."""
+    host = get_graph_host(token)
+    if host != "https://graph.facebook.com":
+        return []
+    try:
+        params = urllib.parse.urlencode({"access_token": token})
+        res = api_request(f"{host}/{api_version}/me/permissions?{params}", retries=1)
+        perms = [
+            f"{p.get('permission')}={p.get('status')}"
+            for p in res.get("data", [])
+        ]
+        print(f"Token permissions: {', '.join(perms) if perms else '(none returned)'}")
+        return [p.get("permission", "") for p in res.get("data", []) if p.get("status") == "granted"]
+    except InstagramAPIError as e:
+        print(f"Note: could not inspect /me/permissions ({e})")
+        return []
+
+
+def upload_temp_github_release_asset(video_path: Path) -> tuple[str, str] | None:
+    """
+    When running inside GitHub Actions on a public repo, upload the MP4 to a rolling
+    'temp-upload' GitHub Release so Meta can fetch it via standard video_url.
+    Returns (public_url, asset_name) or None if unavailable.
+    """
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    gh_token = os.environ.get("GH_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")
+    if not repo or not gh_token:
+        return None
+
+    import subprocess
+
+    tag = "temp-upload"
+    asset_name = f"{int(time.time())}_{video_path.name}"
+    tmp_copy = video_path.parent / asset_name
+    tmp_copy.write_bytes(video_path.read_bytes())
+
+    try:
+        # Ensure rolling release exists
+        chk = subprocess.run(["gh", "release", "view", tag, "-R", repo], capture_output=True, text=True)
+        if chk.returncode != 0:
+            subprocess.run(
+                ["gh", "release", "create", tag, "-R", repo, "--title", "Temporary Upload Buffer", "--notes", "Auto-cleaned temporary Reel buffer"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        subprocess.run(
+            ["gh", "release", "upload", tag, str(tmp_copy), "-R", repo, "--clobber"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        public_url = f"https://github.com/{repo}/releases/download/{tag}/{urllib.parse.quote(asset_name)}"
+        return public_url, asset_name
+    finally:
+        if tmp_copy.exists():
+            tmp_copy.unlink()
+
+
+def delete_temp_github_release_asset(asset_name: str):
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo or not asset_name:
+        return
+    import subprocess
+    subprocess.run(
+        ["gh", "release", "delete-asset", "temp-upload", asset_name, "-R", repo, "-y"],
+        capture_output=True,
+        text=True,
+    )
+
+
+def create_url_reel_container(
+    ig_user_id: str,
+    token: str,
+    video_url: str,
+    caption: str,
+    share_to_feed: bool = True,
+    api_version: str = DEFAULT_API_VERSION,
+) -> str:
+    """Alternative Step 1: Create REELS container from a public HTTPS video_url."""
+    host = get_graph_host(token)
+    url = f"{host}/{api_version}/{ig_user_id}/media"
+    payload = urllib.parse.urlencode({
+        "media_type": "REELS",
+        "video_url": video_url,
+        "caption": caption,
+        "share_to_feed": "true" if share_to_feed else "false",
+        "access_token": token,
+    }).encode("utf-8")
+    res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    container_id = res.get("id")
+    if not container_id:
+        raise InstagramAPIError(f"Failed to create video_url container: {res}")
+    return container_id
+
+
 def upload_reel(
     video_path: Path,
     caption: str,
@@ -298,6 +395,8 @@ def upload_reel(
     if not video_path.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
 
+    log_token_permissions(token, api_version)
+
     if not ig_user_id or ig_user_id.lower() == "me":
         ig_user_id = resolve_ig_user_id(token, api_version)
 
@@ -313,28 +412,52 @@ def upload_reel(
     except InstagramAPIError as e:
         print(f"Warning: could not check publishing limit ({e}); continuing...")
 
-    print(f"1/4 Creating resumable REELS container on {get_graph_host(token)} for {video_path.name}...")
-    container_id, upload_uri = create_resumable_reel_container(
-        ig_user_id=ig_user_id,
-        token=token,
-        caption=caption,
-        share_to_feed=share_to_feed,
-        audio_name=audio_name,
-        api_version=api_version,
-    )
-    print(f"  Container ID: {container_id}")
+    temp_asset_name = ""
+    try:
+        print(f"1/4 Creating resumable REELS container on {get_graph_host(token)} for {video_path.name}...")
+        try:
+            container_id, upload_uri = create_resumable_reel_container(
+                ig_user_id=ig_user_id,
+                token=token,
+                caption=caption,
+                share_to_feed=share_to_feed,
+                audio_name=audio_name,
+                api_version=api_version,
+            )
+            print(f"  Container ID: {container_id}")
 
-    print(f"2/4 Uploading {video_path.stat().st_size / (1024 * 1024):.2f} MB binary to Meta...")
-    up_res = upload_video_binary(upload_uri, token, video_path)
-    print(f"  Upload response: {up_res}")
+            print(f"2/4 Uploading {video_path.stat().st_size / (1024 * 1024):.2f} MB binary to Meta...")
+            up_res = upload_video_binary(upload_uri, token, video_path)
+            print(f"  Upload response: {up_res}")
+        except InstagramAPIError as e:
+            if "HTTP 500" not in str(e):
+                raise
+            print("  Resumable upload returned HTTP 500; trying public video_url fallback via temporary GitHub Release...")
+            uploaded = upload_temp_github_release_asset(video_path)
+            if not uploaded:
+                raise
+            public_url, temp_asset_name = uploaded
+            print(f"  Temp video URL ready: {public_url}")
+            container_id = create_url_reel_container(
+                ig_user_id=ig_user_id,
+                token=token,
+                video_url=public_url,
+                caption=caption,
+                share_to_feed=share_to_feed,
+                api_version=api_version,
+            )
+            print(f"  Container ID (video_url): {container_id}")
 
-    print("3/4 Waiting for Meta video processing...")
-    wait_for_container_ready(container_id, token, api_version)
+        print("3/4 Waiting for Meta video processing...")
+        wait_for_container_ready(container_id, token, api_version)
 
-    print("4/4 Publishing Reel...")
-    media_id = publish_container(ig_user_id, token, container_id, api_version)
-    print(f"Published! Instagram Media ID: {media_id}")
-    return {"container_id": container_id, "media_id": media_id}
+        print("4/4 Publishing Reel...")
+        media_id = publish_container(ig_user_id, token, container_id, api_version)
+        print(f"Published! Instagram Media ID: {media_id}")
+        return {"container_id": container_id, "media_id": media_id}
+    finally:
+        if temp_asset_name:
+            delete_temp_github_release_asset(temp_asset_name)
 
 
 def main():

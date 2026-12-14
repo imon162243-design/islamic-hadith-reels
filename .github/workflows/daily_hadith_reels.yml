@@ -69,6 +69,7 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           IG_HANDLE: ${{ vars.IG_HANDLE }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           COUNT="${{ github.event.inputs.count || '1' }}"
           DRY_RUN="${{ github.event.inputs.dry_run || 'false' }}"
