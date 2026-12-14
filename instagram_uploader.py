@@ -28,17 +28,39 @@ class InstagramAPIError(RuntimeError):
     pass
 
 
-def api_request(url: str, method: str = "GET", data: bytes | None = None, headers: dict | None = None, timeout: int = 120) -> dict:
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            return json.loads(body) if body else {}
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        raise InstagramAPIError(f"HTTP {e.code} on {method} {url}: {err_body}") from e
-    except urllib.error.URLError as e:
-        raise InstagramAPIError(f"Network error on {method} {url}: {e}") from e
+def api_request(
+    url: str,
+    method: str = "GET",
+    data: bytes | None = None,
+    headers: dict | None = None,
+    timeout: int = 120,
+    retries: int = 3,
+) -> dict:
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            last_err = InstagramAPIError(f"HTTP {e.code} on {method} {url}: {err_body}")
+            if e.code >= 500 and attempt < retries:
+                wait_s = attempt * 6
+                print(f"  Meta transient HTTP {e.code} (attempt {attempt}/{retries}); retrying in {wait_s}s...")
+                time.sleep(wait_s)
+                continue
+            raise last_err from e
+        except urllib.error.URLError as e:
+            last_err = InstagramAPIError(f"Network error on {method} {url}: {e}")
+            if attempt < retries:
+                wait_s = attempt * 6
+                print(f"  Network error (attempt {attempt}/{retries}); retrying in {wait_s}s...")
+                time.sleep(wait_s)
+                continue
+            raise last_err from e
+    raise last_err or InstagramAPIError(f"Request failed: {method} {url}")
 
 
 _DETECTED_HOST: str | None = None
@@ -175,15 +197,28 @@ def create_resumable_reel_container(
     """Step 1: Initialize resumable REELS container."""
     host = get_graph_host(token)
     url = f"{host}/{api_version}/{ig_user_id}/media"
-    payload = urllib.parse.urlencode({
+    base_params = {
         "media_type": "REELS",
         "upload_type": "resumable",
         "caption": caption,
         "share_to_feed": "true" if share_to_feed else "false",
-        "audio_name": audio_name,
         "access_token": token,
-    }).encode("utf-8")
-    res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    }
+    params_with_audio = dict(base_params)
+    if audio_name:
+        params_with_audio["audio_name"] = audio_name
+
+    try:
+        payload = urllib.parse.urlencode(params_with_audio).encode("utf-8")
+        res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    except InstagramAPIError as e:
+        if audio_name and "HTTP 500" in str(e):
+            print("  Meta returned HTTP 500 with audio_name; retrying without audio_name...")
+            payload = urllib.parse.urlencode(base_params).encode("utf-8")
+            res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        else:
+            raise
+
     container_id = res.get("id")
     upload_uri = res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{api_version}/{container_id}"
     if not container_id:
