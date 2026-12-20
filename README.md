@@ -1,13 +1,13 @@
-# Automated Daily Islamic Hadith Reels (10 Reels/Day)
+# Automated Daily Islamic Hadith Reels (2 Reels/Day)
 
-Automatically creates **10 short (14–17s) Sahih Hadith Reels every day** in **Arabic + English + Bangla** with **wordless Islamic vocal background tunes** and publishes them to Instagram via the official **Meta Instagram Graph API** on a spaced-out daily schedule using **GitHub Actions**.
+Automatically creates **2 short (14–17s) Sahih Hadith Reels every 24 hours (1 every 12 hours)** in **Arabic + English + Bangla** with **wordless Islamic vocal background tunes** and publishes them to Instagram via the official **Meta Instagram Graph API** using **GitHub Actions**.
 
 ## Features
 - **Authentic Sahih Hadiths**: Pulls verified Arabic, English, and Islamic Foundation Bangla text from Sahih al-Bukhari (`fawazahmed0/hadith-api`) with **465+ short Hadiths** and automatic deduplication (`state/posted_hadiths.json`).
 - **Islamic Tune Only**: Uses 3 wordless Islamic vocal humming/Ahat tunes (`assets/audio/`) — zero singing lyrics, zero musical instruments, normalized to `-14 LUFS`.
 - **Cinematic Visuals & Typography**: Rotates across 5 atmospheric 9:16 vertical scenes (`assets/scenes/`) with smooth Ken Burns motion and HarfBuzz-shaped `Amiri` + `Noto Serif Bengali` + `Noto Serif` cards.
 - **Direct Resumable Upload**: Uploads local MP4s directly to Meta (`rupload.facebook.com`) — no external video hosting server required.
-- **10x Daily Schedule (Bangladesh Peak Hours)**: Posts 1 reel at 7 AM, 9 AM, 11 AM, 1 PM, 3 PM, 5 PM, 6:30 PM, 8 PM, 9:30 PM, and 11 PM BST.
+- **Every 12 Hours Schedule (2/day)**: Posts 1 reel every 12 hours at **8:00 AM BST** (`02:00 UTC`) and **8:00 PM BST** (`14:00 UTC`).
 
 ---
 

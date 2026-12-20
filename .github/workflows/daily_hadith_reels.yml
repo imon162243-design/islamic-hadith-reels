@@ -1,18 +1,10 @@
-name: Daily Islamic Hadith Reels (10/day)
+name: Daily Islamic Hadith Reels (2/day)
 
 on:
   schedule:
-    # 10 reels/day spaced across Bangladesh peak hours (BST = UTC+6)
-    - cron: '0 1 * * *'     # 07:00 AM BST
-    - cron: '0 3 * * *'     # 09:00 AM BST
-    - cron: '0 5 * * *'     # 11:00 AM BST
-    - cron: '0 7 * * *'     # 01:00 PM BST
-    - cron: '0 9 * * *'     # 03:00 PM BST
-    - cron: '0 11 * * *'    # 05:00 PM BST
-    - cron: '30 12 * * *'   # 06:30 PM BST
+    # 2 reels per 24 hours — 1 reel every 12 hours (BST = UTC+6)
+    - cron: '0 2 * * *'     # 08:00 AM BST
     - cron: '0 14 * * *'    # 08:00 PM BST
-    - cron: '30 15 * * *'   # 09:30 PM BST
-    - cron: '0 17 * * *'    # 11:00 PM BST
 
   workflow_dispatch:
     inputs:
