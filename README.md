@@ -7,7 +7,7 @@ Automatically creates **2 short (14–17s) Sahih Hadith Reels every 24 hours (1 
 - **Islamic Tune Only**: Uses 3 wordless Islamic vocal humming/Ahat tunes (`assets/audio/`) — zero singing lyrics, zero musical instruments, normalized to `-14 LUFS`.
 - **Cinematic Visuals & Typography**: Rotates across 5 atmospheric 9:16 vertical scenes (`assets/scenes/`) with smooth Ken Burns motion and HarfBuzz-shaped `Amiri` + `Noto Serif Bengali` + `Noto Serif` cards.
 - **Direct Resumable Upload**: Uploads local MP4s directly to Meta (`rupload.facebook.com`) — no external video hosting server required.
-- **Every 12 Hours Schedule (2/day)**: Posts 1 reel every 12 hours at **8:00 AM BST** (`02:00 UTC`) and **8:00 PM BST** (`14:00 UTC`).
+- **Every 12 Hours Schedule (2/day)**: Posts 1 reel every 12 hours at **10:00 AM BST** (`04:00 UTC`) and **10:00 PM BST** (`16:00 UTC`).
 
 ---
 

@@ -3,8 +3,8 @@ name: Daily Islamic Hadith Reels (2/day)
 on:
   schedule:
     # 2 reels per 24 hours — 1 reel every 12 hours (BST = UTC+6)
-    - cron: '0 2 * * *'     # 08:00 AM BST
-    - cron: '0 14 * * *'    # 08:00 PM BST
+    - cron: '0 4 * * *'     # 10:00 AM BST
+    - cron: '0 16 * * *'    # 10:00 PM BST
 
   workflow_dispatch:
     inputs:
