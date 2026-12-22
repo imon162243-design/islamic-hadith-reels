@@ -192,30 +192,53 @@ def create_resumable_reel_container(
     caption: str,
     share_to_feed: bool = True,
     audio_name: str = "Islamic Background Tune",
+    cover_url: str = "",
+    thumb_offset: int | None = None,
     api_version: str = DEFAULT_API_VERSION,
 ) -> tuple[str, str]:
-    """Step 1: Initialize resumable REELS container."""
+    """Step 1: Initialize resumable REELS container with custom cover_url or thumb_offset."""
     host = get_graph_host(token)
     url = f"{host}/{api_version}/{ig_user_id}/media"
-    base_params = {
-        "media_type": "REELS",
-        "upload_type": "resumable",
-        "caption": caption,
-        "share_to_feed": "true" if share_to_feed else "false",
-        "access_token": token,
-    }
-    params_with_audio = dict(base_params)
-    if audio_name:
-        params_with_audio["audio_name"] = audio_name
 
+    def post_container(include_audio: bool, use_cover_url: bool) -> dict:
+        params = {
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+            "share_to_feed": "true" if share_to_feed else "false",
+            "access_token": token,
+        }
+        if include_audio and audio_name:
+            params["audio_name"] = audio_name
+        if use_cover_url and cover_url:
+            params["cover_url"] = cover_url
+        elif thumb_offset is not None and thumb_offset >= 0:
+            params["thumb_offset"] = str(int(thumb_offset))
+        payload = urllib.parse.urlencode(params).encode("utf-8")
+        return api_request(
+            url,
+            method="POST",
+            data=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+
+    use_cover = bool(cover_url)
     try:
-        payload = urllib.parse.urlencode(params_with_audio).encode("utf-8")
-        res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        res = post_container(include_audio=bool(audio_name), use_cover_url=use_cover)
     except InstagramAPIError as e:
         if audio_name and "HTTP 500" in str(e):
             print("  Meta returned HTTP 500 with audio_name; retrying without audio_name...")
-            payload = urllib.parse.urlencode(base_params).encode("utf-8")
-            res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                res = post_container(include_audio=False, use_cover_url=use_cover)
+            except InstagramAPIError as e2:
+                if use_cover:
+                    print(f"  Meta rejected cover_url ({e2}); retrying with thumb_offset fallback...")
+                    res = post_container(include_audio=False, use_cover_url=False)
+                else:
+                    raise
+        elif use_cover:
+            print(f"  Meta rejected cover_url ({e}); retrying with thumb_offset fallback...")
+            res = post_container(include_audio=bool(audio_name), use_cover_url=False)
         else:
             raise
 
@@ -376,11 +399,13 @@ def upload_via_webhook(
     webhook_url: str,
     hadith_id: str = "",
     source: str = "",
+    cover_path: Path | None = None,
+    thumb_offset_ms: int | None = None,
 ) -> dict:
     """
     Publish Reel through a Make.com (or Zapier/n8n) Custom Webhook.
-    Hosts the MP4 temporarily on the repo's rolling 'temp-upload' GitHub Release
-    (kept for 2 hours so Make + Instagram finish downloading cleanly).
+    Hosts the MP4 (and optional JPEG cover thumbnail) temporarily on the repo's
+    rolling 'temp-upload' GitHub Release (kept for 2 hours so Make + Instagram finish downloading cleanly).
     """
     if not video_path.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
@@ -394,13 +419,29 @@ def upload_via_webhook(
     public_url, asset_name = uploaded
     print(f"  Public video_url: {public_url}")
 
-    payload = json.dumps({
+    cover_url = ""
+    if cover_path and cover_path.exists():
+        try:
+            cover_uploaded = upload_temp_github_release_asset(cover_path)
+            if cover_uploaded:
+                cover_url, _ = cover_uploaded
+                print(f"  Public cover_url: {cover_url}")
+        except Exception as e:
+            print(f"  Warning: could not host cover thumbnail ({e}); continuing without cover_url...")
+
+    payload_obj = {
         "video_url": public_url,
         "caption": caption,
         "hadith_id": hadith_id,
         "source": source,
         "filename": video_path.name,
-    }, ensure_ascii=False).encode("utf-8")
+    }
+    if cover_url:
+        payload_obj["cover_url"] = cover_url
+    if thumb_offset_ms is not None and thumb_offset_ms >= 0:
+        payload_obj["thumb_offset_ms"] = int(thumb_offset_ms)
+
+    payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
 
     print("2/2 Sending Reel payload to Make.com webhook...")
     req = urllib.request.Request(
@@ -420,9 +461,15 @@ def upload_via_webhook(
     except urllib.error.URLError as e:
         raise InstagramAPIError(f"Webhook network error: {e}") from e
 
-    # Prune old temp assets from earlier runs (keeps current asset alive for 2h)
+    # Prune old temp assets from earlier runs (keeps current assets alive for 2h)
     prune_old_temp_release_assets(max_age_sec=7200)
-    return {"webhook_status": status, "video_url": public_url, "asset_name": asset_name, "media_id": f"make:{asset_name}"}
+    return {
+        "webhook_status": status,
+        "video_url": public_url,
+        "cover_url": cover_url,
+        "asset_name": asset_name,
+        "media_id": f"make:{asset_name}",
+    }
 
 
 def delete_temp_github_release_asset(asset_name: str):
@@ -443,19 +490,44 @@ def create_url_reel_container(
     video_url: str,
     caption: str,
     share_to_feed: bool = True,
+    cover_url: str = "",
+    thumb_offset: int | None = None,
     api_version: str = DEFAULT_API_VERSION,
 ) -> str:
     """Alternative Step 1: Create REELS container from a public HTTPS video_url."""
     host = get_graph_host(token)
     url = f"{host}/{api_version}/{ig_user_id}/media"
-    payload = urllib.parse.urlencode({
-        "media_type": "REELS",
-        "video_url": video_url,
-        "caption": caption,
-        "share_to_feed": "true" if share_to_feed else "false",
-        "access_token": token,
-    }).encode("utf-8")
-    res = api_request(url, method="POST", data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+    def post_container(use_cover_url: bool) -> dict:
+        params = {
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true" if share_to_feed else "false",
+            "access_token": token,
+        }
+        if use_cover_url and cover_url:
+            params["cover_url"] = cover_url
+        elif thumb_offset is not None and thumb_offset >= 0:
+            params["thumb_offset"] = str(int(thumb_offset))
+        payload = urllib.parse.urlencode(params).encode("utf-8")
+        return api_request(
+            url,
+            method="POST",
+            data=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+
+    use_cover = bool(cover_url)
+    try:
+        res = post_container(use_cover_url=use_cover)
+    except InstagramAPIError as e:
+        if use_cover:
+            print(f"  Meta rejected cover_url on video_url container ({e}); retrying with thumb_offset fallback...")
+            res = post_container(use_cover_url=False)
+        else:
+            raise
+
     container_id = res.get("id")
     if not container_id:
         raise InstagramAPIError(f"Failed to create video_url container: {res}")
@@ -469,6 +541,8 @@ def upload_reel(
     token: str | None = None,
     share_to_feed: bool = True,
     audio_name: str = "Islamic Background Tune",
+    cover_path: Path | None = None,
+    thumb_offset_ms: int | None = None,
     api_version: str = DEFAULT_API_VERSION,
 ) -> dict:
     token = (token or os.environ.get("IG_ACCESS_TOKEN", "")).strip()
@@ -496,9 +570,25 @@ def upload_reel(
     except InstagramAPIError as e:
         print(f"Warning: could not check publishing limit ({e}); continuing...")
 
-    temp_asset_name = ""
-    try:
-        print(f"1/4 Creating resumable REELS container on {get_graph_host(token)} for {video_path.name}...")
+    # Host custom JPEG thumbnail on rolling temp-upload release when running in GitHub Actions
+    cover_url = ""
+    hosted_cover = False
+    if cover_path and cover_path.exists():
+        try:
+            cover_uploaded = upload_temp_github_release_asset(cover_path)
+            if cover_uploaded:
+                cover_url, _ = cover_uploaded
+                hosted_cover = True
+                print(f"Hosted custom cover thumbnail ({cover_path.stat().st_size / 1024:.1f} KB): {cover_url}")
+            else:
+                print(f"Note: GITHUB_REPOSITORY/GH_TOKEN not set; using thumb_offset={thumb_offset_ms}ms fallback.")
+        except Exception as e:
+            print(f"Warning: could not host cover thumbnail ({e}); using thumb_offset={thumb_offset_ms}ms fallback.")
+
+    def create_and_process(active_cover_url: str, active_thumb_offset: int | None) -> tuple[str, str]:
+        temp_video_asset = ""
+        thumb_desc = f"cover_url" if active_cover_url else (f"thumb_offset={active_thumb_offset}ms" if active_thumb_offset is not None else "default")
+        print(f"1/4 Creating resumable REELS container on {get_graph_host(token)} for {video_path.name} (thumbnail: {thumb_desc})...")
         try:
             container_id, upload_uri = create_resumable_reel_container(
                 ig_user_id=ig_user_id,
@@ -506,6 +596,8 @@ def upload_reel(
                 caption=caption,
                 share_to_feed=share_to_feed,
                 audio_name=audio_name,
+                cover_url=active_cover_url,
+                thumb_offset=active_thumb_offset,
                 api_version=api_version,
             )
             print(f"  Container ID: {container_id}")
@@ -520,7 +612,7 @@ def upload_reel(
             uploaded = upload_temp_github_release_asset(video_path)
             if not uploaded:
                 raise
-            public_url, temp_asset_name = uploaded
+            public_url, temp_video_asset = uploaded
             print(f"  Temp video URL ready: {public_url}")
             container_id = create_url_reel_container(
                 ig_user_id=ig_user_id,
@@ -528,20 +620,48 @@ def upload_reel(
                 video_url=public_url,
                 caption=caption,
                 share_to_feed=share_to_feed,
+                cover_url=active_cover_url,
+                thumb_offset=active_thumb_offset,
                 api_version=api_version,
             )
             print(f"  Container ID (video_url): {container_id}")
 
         print("3/4 Waiting for Meta video processing...")
         wait_for_container_ready(container_id, token, api_version)
+        return container_id, temp_video_asset
+
+    temp_video_asset = ""
+    used_cover_url = cover_url
+    try:
+        try:
+            container_id, temp_video_asset = create_and_process(cover_url, thumb_offset_ms)
+        except InstagramAPIError as e:
+            # If Meta failed while fetching/processing cover_url asynchronously, retry once cleanly with thumb_offset
+            if cover_url and "Container processing failed" in str(e):
+                print(f"  Warning: container processing failed with cover_url ({e}); retrying with thumb_offset={thumb_offset_ms}ms...")
+                if temp_video_asset:
+                    delete_temp_github_release_asset(temp_video_asset)
+                    temp_video_asset = ""
+                used_cover_url = ""
+                container_id, temp_video_asset = create_and_process("", thumb_offset_ms)
+            else:
+                raise
 
         print("4/4 Publishing Reel...")
         media_id = publish_container(ig_user_id, token, container_id, api_version)
         print(f"Published! Instagram Media ID: {media_id}")
-        return {"container_id": container_id, "media_id": media_id}
+        if hosted_cover:
+            # Keep newly uploaded cover alive for 2h for Meta CDN; prune older temp assets
+            prune_old_temp_release_assets(max_age_sec=7200)
+        return {
+            "container_id": container_id,
+            "media_id": media_id,
+            "cover_url": used_cover_url,
+            "thumb_offset_ms": None if used_cover_url else thumb_offset_ms,
+        }
     finally:
-        if temp_asset_name:
-            delete_temp_github_release_asset(temp_asset_name)
+        if temp_video_asset:
+            delete_temp_github_release_asset(temp_video_asset)
 
 
 def main():
@@ -549,21 +669,36 @@ def main():
     parser.add_argument("--video", required=True, help="Path to 9:16 MP4 video")
     parser.add_argument("--caption-file", default="", help="Path to UTF-8 caption text file")
     parser.add_argument("--caption", default="", help="Direct caption text")
+    parser.add_argument("--cover", default="", help="Optional path to 1080x1920 JPEG cover thumbnail")
+    parser.add_argument("--thumb-offset-ms", type=int, default=None, help="Optional fallback video thumbnail offset in ms")
     parser.add_argument("--audio-name", default="Islamic Background Tune", help="Original audio label")
     parser.add_argument("--dry-run", action="store_true", help="Validate inputs without calling Meta API")
     args = parser.parse_args()
 
     video_path = Path(args.video)
+    cover_path = Path(args.cover) if args.cover else None
     caption = Path(args.caption_file).read_text(encoding="utf-8").strip() if args.caption_file else args.caption
 
     if args.dry_run:
         if not video_path.exists():
             raise FileNotFoundError(video_path)
+        if cover_path and not cover_path.exists():
+            raise FileNotFoundError(cover_path)
         print(f"[DRY RUN] Would upload {video_path} ({video_path.stat().st_size / (1024*1024):.2f} MB)")
+        if cover_path:
+            print(f"[DRY RUN] Cover JPEG: {cover_path} ({cover_path.stat().st_size / 1024:.1f} KB)")
+        if args.thumb_offset_ms is not None:
+            print(f"[DRY RUN] Fallback thumb_offset: {args.thumb_offset_ms} ms")
         print(f"[DRY RUN] Caption ({len(caption)} chars):\n{caption[:200]}...")
         return
 
-    res = upload_reel(video_path=video_path, caption=caption, audio_name=args.audio_name)
+    res = upload_reel(
+        video_path=video_path,
+        caption=caption,
+        audio_name=args.audio_name,
+        cover_path=cover_path,
+        thumb_offset_ms=args.thumb_offset_ms,
+    )
     print(json.dumps(res, indent=2))
 
 

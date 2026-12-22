@@ -74,20 +74,30 @@ def run_one(index: int, dry_run: bool, handle: str) -> dict:
     subprocess.run(cmd, check=True)
 
     video_path = OUTPUT_DIR / f"{out_slug}_islamic_tune.mp4"
+    cover_path = OUTPUT_DIR / f"{out_slug}_cover.jpg"
     caption_path = OUTPUT_DIR / f"{out_slug}_caption.txt"
     caption = caption_path.read_text(encoding="utf-8").strip()
+
+    # Fallback frame timestamp (midpoint of main Hadith card) if cover_url hosting is unavailable
+    hook_end = round(min(3.4, duration * 0.22), 2)
+    closing_dur = round(min(3.3, duration * 0.22), 2)
+    hadith_start = round(hook_end - 0.15, 2)
+    hadith_end = round(duration - closing_dur, 2)
+    thumb_offset_ms = int(round(((hadith_start + hadith_end) / 2.0) * 1000))
 
     record = {
         "id": hadith["id"],
         "source": hadith["source_en"],
         "video": str(video_path),
+        "cover": str(cover_path),
+        "thumb_offset_ms": thumb_offset_ms,
         "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "media_id": None,
         "dry_run": dry_run,
     }
 
     if dry_run:
-        print(f"[DRY RUN] Skipping Instagram upload for {video_path.name}")
+        print(f"[DRY RUN] Skipping Instagram upload for {video_path.name} (cover: {cover_path.name})")
         return record
 
     webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
@@ -98,15 +108,21 @@ def run_one(index: int, dry_run: bool, handle: str) -> dict:
             webhook_url=webhook_url,
             hadith_id=hadith["id"],
             source=hadith["source_en"],
+            cover_path=cover_path,
+            thumb_offset_ms=thumb_offset_ms,
         )
     else:
         res = upload_reel(
             video_path=video_path,
             caption=caption,
             audio_name="Islamic Background Tune",
+            cover_path=cover_path,
+            thumb_offset_ms=thumb_offset_ms,
         )
     record["media_id"] = res.get("media_id")
     record["container_id"] = res.get("container_id")
+    if res.get("cover_url"):
+        record["cover_url"] = res["cover_url"]
 
     state.setdefault("posted", []).append({
         "id": hadith["id"],

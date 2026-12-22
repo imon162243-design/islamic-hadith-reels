@@ -79,7 +79,7 @@ jobs:
           name: hadith-reel-preview-${{ github.run_number }}
           path: |
             output/*.mp4
-            output/*_cover.png
+            output/*_cover.*
             output/*_caption.txt
           retention-days: 7
 

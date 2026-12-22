@@ -12,6 +12,7 @@ import argparse
 import html
 import json
 import math
+import re
 import subprocess
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -78,9 +79,30 @@ HADITH_PRESETS = {
 }
 
 
+ARABIC_RUN_RE = re.compile(r"([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)")
+
+
 def normalize_bangla(text: str) -> str:
     text = text.replace("\u09c7\u09be", "\u09cb").replace("\u09c7\u09d7", "\u09cc")
     return unicodedata.normalize("NFC", text).strip()
+
+
+def format_mixed_html(text: str) -> str:
+    """HTML-escape text while wrapping Arabic/ﷺ runs in an Amiri serif span."""
+    escaped = html.escape(text)
+    return ARABIC_RUN_RE.sub(r'<span class="ar-glyph">\1</span>', escaped)
+
+
+def excerpt_text(text: str, max_chars: int) -> str:
+    """Trim text cleanly at a word boundary for high-impact thumbnail headlines."""
+    clean = " ".join(text.strip().split())
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[:max_chars].rsplit(" ", 1)[0]
+    if len(cut) < int(max_chars * 0.55):
+        cut = clean[:max_chars]
+    cut = cut.rstrip(" ,;:-—–।.")
+    return cut + "…"
 
 
 def base_css() -> str:
@@ -94,12 +116,18 @@ def base_css() -> str:
       -webkit-font-smoothing: antialiased;
       text-rendering: optimizeLegibility;
     }
+    .ar-glyph {
+      font-family: 'Amiri', 'Noto Naskh Arabic', serif;
+      direction: rtl;
+      unicode-bidi: isolate;
+      font-size: 1.15em;
+    }
     """
 
 
 def build_scrim_html(hadith: dict, handle: str) -> str:
-    topic_en = html.escape(hadith["topic_en"])
-    topic_bn = html.escape(normalize_bangla(hadith["topic_bn"]))
+    topic_en = format_mixed_html(hadith["topic_en"])
+    topic_bn = format_mixed_html(normalize_bangla(hadith["topic_bn"]))
     handle_html = f'<div class="handle">{html.escape(handle)}</div>' if handle else ""
     return f"""<!DOCTYPE html>
 <html>
@@ -176,8 +204,8 @@ body {{
 
 
 def build_hook_html(hadith: dict) -> str:
-    hook_en = html.escape(hadith["hook_en"])
-    hook_bn = html.escape(normalize_bangla(hadith["hook_bn"]))
+    hook_en = format_mixed_html(hadith["hook_en"])
+    hook_bn = format_mixed_html(normalize_bangla(hadith["hook_bn"]))
     return f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><style>
@@ -470,6 +498,197 @@ def build_closing_html(hadith: dict) -> str:
 </html>"""
 
 
+def build_thumbnail_html(hadith: dict, handle: str = "") -> str:
+    """
+    Build a dedicated 1080x1920 Reels cover overlay designed to look crisp on:
+    - Full 9:16 Reels tab & Explore feed
+    - Center 3:4 profile grid crop (y: 240–1680px)
+    - Center 1:1 square profile grid crop (y: 420–1500px)
+    """
+    topic_en = format_mixed_html(hadith["topic_en"])
+    topic_bn = format_mixed_html(normalize_bangla(hadith["topic_bn"]))
+    en_excerpt = excerpt_text(hadith["en"], 78)
+    bn_excerpt = excerpt_text(normalize_bangla(hadith["bn"]), 86)
+    source_en = html.escape(hadith["source_en"])
+    source_bn = html.escape(normalize_bangla(hadith["source_bn"]))
+
+    en_size = 44 if len(en_excerpt) <= 58 else 39
+    bn_size = 38 if len(bn_excerpt) <= 66 else 34
+    handle_html = f'<div class="handle">{html.escape(handle)}</div>' if handle else ""
+
+    return f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+{base_css()}
+body {{
+  position: relative;
+  background:
+    radial-gradient(ellipse 92% 60% at 50% 50%, rgba(5, 9, 18, 0.62) 0%, rgba(5, 9, 18, 0.34) 58%, rgba(4, 7, 14, 0.72) 100%),
+    linear-gradient(180deg, rgba(4, 7, 14, 0.70) 0%, rgba(6, 10, 18, 0.14) 22%, rgba(6, 10, 18, 0.18) 78%, rgba(4, 7, 14, 0.78) 100%);
+}}
+.wrap {{
+  width: 1080px;
+  height: 1920px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 450px 72px 450px 72px;
+}}
+.card {{
+  width: 100%;
+  padding: 50px 52px 46px 52px;
+  border-radius: 38px;
+  background: linear-gradient(180deg, rgba(7, 12, 23, 0.74) 0%, rgba(9, 15, 28, 0.64) 100%);
+  border: 2px solid rgba(242, 214, 148, 0.46);
+  box-shadow:
+    0 28px 72px rgba(0, 0, 0, 0.62),
+    inset 0 0 0 1px rgba(255, 245, 214, 0.10);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}}
+.topic-pill {{
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(242, 214, 148, 0.42);
+  background: rgba(242, 214, 148, 0.12);
+  margin-bottom: 24px;
+}}
+.topic-en {{
+  font-family: 'Noto Sans', sans-serif;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 2.6px;
+  color: #F5DA95;
+}}
+.topic-dot {{
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(245, 218, 149, 0.85);
+}}
+.topic-bn {{
+  font-family: 'Noto Serif Bengali', 'Noto Sans Bengali', serif;
+  font-size: 21px;
+  color: rgba(255, 250, 238, 0.96);
+}}
+.arabic-header {{
+  font-family: 'Amiri', 'Noto Naskh Arabic', serif;
+  font-size: 56px;
+  line-height: 1.5;
+  color: #F7DD9B;
+  direction: rtl;
+  unicode-bidi: isolate;
+  text-shadow: 0 4px 24px rgba(0, 0, 0, 0.88);
+  margin-bottom: 14px;
+}}
+.ornament {{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-bottom: 26px;
+}}
+.line {{
+  width: 108px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(242, 214, 148, 0.90), transparent);
+}}
+.diamond {{
+  width: 10px;
+  height: 10px;
+  transform: rotate(45deg);
+  background: #F5DA95;
+}}
+.headline-en {{
+  font-family: 'Noto Serif', serif;
+  font-size: {en_size}px;
+  font-weight: 700;
+  line-height: 1.34;
+  color: #FFFDF8;
+  text-shadow: 0 4px 20px rgba(0, 0, 0, 0.90);
+  margin-bottom: 22px;
+}}
+.headline-bn {{
+  font-family: 'Noto Serif Bengali', 'Noto Sans Bengali', serif;
+  font-size: {bn_size}px;
+  font-weight: 600;
+  line-height: 1.54;
+  color: #F6E2B3;
+  text-shadow: 0 4px 18px rgba(0, 0, 0, 0.90);
+  margin-bottom: 32px;
+}}
+.ref-pill {{
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 28px;
+  border-radius: 999px;
+  background: rgba(242, 214, 148, 0.16);
+  border: 1.5px solid rgba(242, 214, 148, 0.44);
+  font-family: 'Noto Sans', 'Noto Sans Bengali', sans-serif;
+  font-size: 22px;
+  font-weight: 600;
+  color: #F7DF9E;
+  letter-spacing: 0.4px;
+}}
+.handle {{
+  position: absolute;
+  bottom: 280px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-family: 'Noto Sans', sans-serif;
+  font-size: 24px;
+  letter-spacing: 2.2px;
+  color: rgba(245, 218, 149, 0.78);
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
+}}
+</style></head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="topic-pill">
+        <span class="topic-en">{topic_en}</span>
+        <span class="topic-dot"></span>
+        <span class="topic-bn">{topic_bn}</span>
+      </div>
+      <div class="arabic-header">قَالَ رَسُولُ اللَّهِ ﷺ</div>
+      <div class="ornament"><span class="line"></span><span class="diamond"></span><span class="line"></span></div>
+      <div class="headline-en">“{format_mixed_html(en_excerpt)}”</div>
+      <div class="headline-bn">“{format_mixed_html(bn_excerpt)}”</div>
+      <div class="ref-pill">{source_en} &nbsp;·&nbsp; {source_bn}</div>
+    </div>
+  </div>
+  {handle_html}
+</body>
+</html>"""
+
+
+def render_thumbnail_jpg(scene_path: Path, overlay_png: Path, out_jpg: Path):
+    """Composite the 1080x1920 thumbnail overlay over the scene into an Instagram-compliant sRGB JPEG."""
+    vf = (
+        f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+        f"crop={WIDTH}:{HEIGHT},setsar=1[bg];"
+        f"[bg][1:v]overlay=0:0:format=auto,format=yuvj420p[out]"
+    )
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-i", str(scene_path),
+        "-i", str(overlay_png),
+        "-filter_complex", vf,
+        "-map", "[out]",
+        "-frames:v", "1",
+        "-q:v", "2",
+        "-update", "1",
+        str(out_jpg),
+    ], check=True)
+
+
 def build_background_video(scene_paths: list[Path], total_duration: float, out_path: Path):
     """Render smooth 1080x1920 30fps Ken Burns background across 1–2 scenes."""
     n = len(scene_paths)
@@ -670,6 +889,7 @@ def main():
     hook_png = cards_dir / "01_hook.png"
     hadith_png = cards_dir / "02_hadith.png"
     closing_png = cards_dir / "03_closing.png"
+    thumb_overlay_png = cards_dir / "04_thumbnail_overlay.png"
 
     manifest = {
         "width": WIDTH,
@@ -679,12 +899,13 @@ def main():
             {"html": build_hook_html(hadith), "output": str(hook_png), "omitBackground": True},
             {"html": build_hadith_html(hadith), "output": str(hadith_png), "omitBackground": True},
             {"html": build_closing_html(hadith), "output": str(closing_png), "omitBackground": True},
+            {"html": build_thumbnail_html(hadith, args.handle), "output": str(thumb_overlay_png), "omitBackground": True},
         ],
     }
     manifest_path = work_dir / "render_manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
-    print(f"Rendering Hadith cards ({total_dur:.1f}s reel) via Chromium...")
+    print(f"Rendering Hadith cards & cover overlay ({total_dur:.1f}s reel) via Chromium...")
     subprocess.run(["node", str(RENDER_SCRIPT), str(manifest_path)], check=True)
 
     # Use 2 atmospheric scenes with a gentle crossfade at the midpoint
@@ -714,14 +935,11 @@ def main():
     mux_with_audio(silent_video, Path(args.audio), args.audio_start, total_dur, out_primary)
     write_caption(hadith, args.audio_label, OUTPUT_DIR / f"{slug}_caption.txt")
 
-    # Cover frame from main Hadith card
-    cover_path = OUTPUT_DIR / f"{slug}_cover.png"
-    sample_ts = (hadith_start + hadith_end) / 2.0
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-        "-ss", f"{sample_ts:.2f}", "-i", str(out_primary),
-        "-frames:v", "1", "-update", "1", str(cover_path),
-    ], check=True)
+    # Dedicated 1080x1920 sRGB JPEG thumbnail (Instagram Reels cover_url requires JPEG)
+    cover_path = OUTPUT_DIR / f"{slug}_cover.jpg"
+    print(f"Rendering custom Reels cover thumbnail -> {cover_path}")
+    render_thumbnail_jpg(scene_paths[0], thumb_overlay_png, cover_path)
+    thumb_offset_ms = int(round(((hadith_start + hadith_end) / 2.0) * 1000))
 
     outputs = [str(out_primary)]
 
@@ -733,9 +951,10 @@ def main():
 
     print("\nDONE!")
     for o in outputs:
-        print(f"Reel MP4 : {o}")
-    print(f"Cover PNG: {cover_path}")
-    print(f"Caption  : {OUTPUT_DIR / f'{slug}_caption.txt'}")
+        print(f"Reel MP4    : {o}")
+    print(f"Cover JPG   : {cover_path}")
+    print(f"Thumb Offset: {thumb_offset_ms} ms")
+    print(f"Caption     : {OUTPUT_DIR / f'{slug}_caption.txt'}")
 
 
 if __name__ == "__main__":
