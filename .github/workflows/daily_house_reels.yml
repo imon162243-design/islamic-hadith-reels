@@ -1,19 +1,19 @@
-name: Daily Living House Reels (2/day)
+name: Daily Solo House-Builder Reels (2/day)
 
 on:
   schedule:
-    # 2 reels per 24 hours — Treehouse, Forest Cabin & Underground Home (BST = UTC+6)
+    # 2 live-action solo house-building Reels per day (Tree · Forest · Underground, BST = UTC+6)
     - cron: '0 8 * * *'     # 2:00 PM BST
     - cron: '0 14 * * *'    # 8:00 PM BST
 
   workflow_dispatch:
     inputs:
       count:
-        description: 'Number of house reels to generate in this run (1–6)'
+        description: 'Number of house-building reels to generate in this run (1–4)'
         required: false
         default: '1'
       category:
-        description: 'House type (auto rotates Tree -> Forest -> Underground)'
+        description: 'Build type (auto rotates Tree -> Forest -> Underground)'
         type: choice
         options:
           - auto
@@ -22,8 +22,17 @@ on:
           - underground
         required: false
         default: 'auto'
+      provider:
+        description: 'AI Video Provider (auto uses GEMINI_API_KEY if set, else FAL_KEY)'
+        type: choice
+        options:
+          - auto
+          - gemini
+          - fal
+        required: false
+        default: 'auto'
       dry_run:
-        description: 'Test render only (do NOT upload to Instagram)'
+        description: 'Generate video & thumbnail only (do NOT upload to Instagram)'
         type: boolean
         required: false
         default: false
@@ -36,9 +45,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  generate-and-publish-house:
+  generate-and-publish-house-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -54,14 +63,18 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install ffmpeg and typography fonts
+      - name: Install ffmpeg, fonts, and Google GenAI SDK
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-noto-core
           fc-cache -f
+          pip install -q -U "google-genai>=2.30.1"
 
-      - name: Generate and publish Living House Reel(s)
+      - name: Generate and publish Solo House-Builder Reel(s)
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FAL_KEY: ${{ secrets.FAL_KEY }}
+          HOUSE_VIDEO_RESOLUTION: ${{ vars.HOUSE_VIDEO_RESOLUTION || '720p' }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
@@ -70,18 +83,19 @@ jobs:
         run: |
           COUNT="${{ github.event.inputs.count || '1' }}"
           CATEGORY="${{ github.event.inputs.category || 'auto' }}"
+          PROVIDER="${{ github.event.inputs.provider || 'auto' }}"
           DRY_RUN="${{ github.event.inputs.dry_run || 'false' }}"
           if [ "$DRY_RUN" = "true" ]; then
-            python3 -u daily_house_runner.py --count "$COUNT" --category "$CATEGORY" --dry-run
+            python3 -u daily_house_runner.py --count "$COUNT" --category "$CATEGORY" --provider "$PROVIDER" --dry-run
           else
-            python3 -u daily_house_runner.py --count "$COUNT" --category "$CATEGORY"
+            python3 -u daily_house_runner.py --count "$COUNT" --category "$CATEGORY" --provider "$PROVIDER"
           fi
 
       - name: Upload preview artifact on dry-run
         if: ${{ github.event.inputs.dry_run == 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: house-reel-preview-${{ github.run_number }}
+          name: house-builder-preview-${{ github.run_number }}
           path: |
             output/houses/*.mp4
             output/houses/*_cover.jpg
@@ -95,7 +109,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state/posted_houses.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore: record published Living House reel [skip ci]"
+            git commit -m "chore: record published Solo House-Builder reel [skip ci]"
             git pull --rebase origin main || git pull --rebase
             git push
           fi

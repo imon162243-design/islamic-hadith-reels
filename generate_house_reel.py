@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """
-Cinematic Living House Tour Reel Generator (Treehouse · Forest Cabin · Underground Home)
-Creates 1080x1920 (9:16) 15–19s Instagram Reels featuring:
-- 4-scene architectural Ken Burns tour with smooth crossfades
-- Minimal editorial glass captions positioned safely above Instagram UI chrome
-- Real relaxing nature ambience (rain, forest birds, woodland stream, crackling fireplace) at -14 LUFS
-- Dedicated 1080x1920 sRGB JPEG cover thumbnail designed for both 9:16 Reels and 1:1 / 3:4 profile grids
+Live-Action Solo House-Builder Reel Generator (Treehouse · Forest Cabin · Underground House)
+Generates genuine start-to-finish AI live-action video of a man building an entire house from scratch:
+  - Primary provider (GEMINI_API_KEY): Google Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)
+    Generates a full 15s 9:16 live-action video with native woodworking/digging/fireplace ASMR audio.
+  - Alternative provider (FAL_KEY): fal.ai Veo 3 Fast (`fal-ai/veo3/fast`)
+    Generates 3 sequential 6s live-action 9:16 construction stages with native audio and stitches them cleanly.
+
+Post-processes into Instagram Reels specs (1080x1920, 30fps, H.264/AAC -14 LUFS, +faststart)
+and renders a dedicated 1080x1920 sRGB JPEG cover thumbnail from the actual generated finished-house reveal frame!
 """
 
 import argparse
+import base64
 import html
 import json
-import math
+import os
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -26,41 +32,224 @@ HEIGHT = 1920
 FPS = 30
 
 
-def base_css() -> str:
-    return """
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body {
-      width: 1080px;
-      height: 1920px;
-      overflow: hidden;
-      background: transparent;
-      -webkit-font-smoothing: antialiased;
-      text-rendering: optimizeLegibility;
-    }
+def probe_duration(video_path: Path) -> float:
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(video_path),
+    ], text=True).strip()
+    return float(out)
+
+
+def has_audio_stream(video_path: Path) -> bool:
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=codec_type",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(video_path),
+    ], text=True).strip()
+    return bool(out)
+
+
+def generate_via_gemini_omni(
+    prompt: str,
+    out_raw_mp4: Path,
+    duration_sec: int = 15,
+    resolution: str = "720p",
+    model: str = "gemini-omni-1.2-flash",
+) -> Path:
     """
+    Generate a single coherent 15s 9:16 live-action video with native synced audio
+    using Google Gemini Omni 1.2 Flash (`google-genai` Interactions API).
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+
+    from google import genai  # Installed in GitHub Actions workflow (`pip install -U google-genai`)
+
+    duration_sec = max(3, min(15, int(duration_sec)))
+    client = genai.Client(api_key=api_key)
+
+    print(f"Calling Gemini Omni ({model}, {duration_sec}s, 9:16, {resolution})...")
+    interaction = client.interactions.create(
+        model=model,
+        input=prompt,
+        response_format={
+            "type": "video",
+            "duration": f"{duration_sec}s",
+            "aspect_ratio": "9:16",
+            "resolution": resolution,
+            "delivery": "uri",
+        },
+    )
+
+    video_output = getattr(interaction, "output_video", None)
+    if video_output is None:
+        raise RuntimeError(f"Gemini Omni returned no output_video (interaction id={getattr(interaction, 'id', '?')})")
+
+    # Handle inline base64 or URI delivery seamlessly
+    if getattr(video_output, "data", None):
+        raw_bytes = video_output.data
+        if isinstance(raw_bytes, str):
+            raw_bytes = base64.b64decode(raw_bytes)
+        out_raw_mp4.write_bytes(raw_bytes)
+        print(f"Saved Gemini Omni inline video ({out_raw_mp4.stat().st_size / (1024 * 1024):.2f} MB)")
+        return out_raw_mp4
+
+    uri = getattr(video_output, "uri", None)
+    if not uri:
+        raise RuntimeError(f"Gemini Omni output_video had neither data nor uri: {video_output}")
+
+    file_id = uri.rstrip("/").split("/")[-1]
+    file_name = file_id if file_id.startswith("files/") else f"files/{file_id}"
+    print(f"Waiting for Gemini file {file_name} to become ACTIVE...")
+    for _ in range(90):
+        f_info = client.files.get(name=file_name)
+        state_name = getattr(getattr(f_info, "state", None), "name", str(getattr(f_info, "state", "")))
+        if state_name == "ACTIVE":
+            break
+        if state_name == "FAILED":
+            raise RuntimeError(f"Gemini Omni file processing failed for {file_name}")
+        time.sleep(5)
+
+    print(f"Downloading generated MP4 to {out_raw_mp4}...")
+    downloaded = client.files.download(file=uri)
+    if isinstance(downloaded, (bytes, bytearray)):
+        out_raw_mp4.write_bytes(downloaded)
+    elif not out_raw_mp4.exists():
+        # SDK compatibility fallback for download_path kwarg
+        client.files.download(file=uri, download_path=str(out_raw_mp4))
+
+    if not out_raw_mp4.exists() or out_raw_mp4.stat().st_size < 10_000:
+        raise RuntimeError(f"Downloaded Gemini video is empty or missing: {out_raw_mp4}")
+    print(f"Saved Gemini Omni video ({out_raw_mp4.stat().st_size / (1024 * 1024):.2f} MB)")
+    return out_raw_mp4
 
 
-def build_scrim_html(episode: dict, handle: str = "") -> str:
-    """Light edge vignette + subtle top category pill so architecture stays vivid and unobstructed."""
+def _fal_request(url: str, fal_key: str, payload: dict | None = None, method: str = "GET") -> dict:
+    headers = {
+        "Authorization": f"Key {fal_key}",
+        "Content-Type": "application/json",
+    }
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"fal.ai HTTP {e.code} on {method} {url}: {body}") from e
+
+
+def generate_via_fal_veo3(
+    stage_prompts: list[str],
+    work_dir: Path,
+    out_raw_mp4: Path,
+    model: str = "fal-ai/veo3/fast",
+    clip_duration: str = "6s",
+    resolution: str = "720p",
+) -> Path:
+    """
+    Generate 3 sequential live-action 9:16 construction stages via fal.ai Veo 3 Fast
+    (with native woodworking/digging audio) and concatenate them seamlessly.
+    """
+    fal_key = os.environ.get("FAL_KEY", "").strip()
+    if not fal_key:
+        raise RuntimeError("Missing FAL_KEY environment variable.")
+
+    submit_url = f"https://queue.fal.run/{model.strip('/')}"
+    clip_paths: list[Path] = []
+
+    for idx, prompt in enumerate(stage_prompts, start=1):
+        print(f"Submitting fal.ai stage {idx}/{len(stage_prompts)} ({model}, {clip_duration}, 9:16)...")
+        queued = _fal_request(
+            submit_url,
+            fal_key,
+            payload={
+                "prompt": prompt,
+                "aspect_ratio": "9:16",
+                "duration": clip_duration,
+                "resolution": resolution,
+                "generate_audio": True,
+                "enhance_prompt": True,
+                "auto_fix": True,
+            },
+            method="POST",
+        )
+        status_url = queued.get("status_url")
+        response_url = queued.get("response_url")
+        if not status_url or not response_url:
+            raise RuntimeError(f"Unexpected fal.ai queue response: {queued}")
+
+        for _ in range(120):
+            st = _fal_request(status_url, fal_key, method="GET")
+            state = st.get("status", "")
+            print(f"  Stage {idx} status: {state}")
+            if state == "COMPLETED":
+                break
+            if state in ("FAILED", "CANCELLED"):
+                raise RuntimeError(f"fal.ai stage {idx} failed: {st}")
+            time.sleep(6)
+        else:
+            raise RuntimeError(f"Timed out waiting for fal.ai stage {idx}")
+
+        result = _fal_request(response_url, fal_key, method="GET")
+        video_info = result.get("video") or result.get("data", {}).get("video") or {}
+        video_url = video_info.get("url")
+        if not video_url:
+            raise RuntimeError(f"No video.url returned by fal.ai stage {idx}: {result}")
+
+        clip_path = work_dir / f"fal_stage_{idx:02d}.mp4"
+        print(f"  Downloading stage {idx} -> {clip_path.name}")
+        with urllib.request.urlopen(video_url, timeout=180) as r:
+            clip_path.write_bytes(r.read())
+        clip_paths.append(clip_path)
+
+    # Normalize & concatenate all stage clips cleanly
+    norm_paths: list[Path] = []
+    for idx, cp in enumerate(clip_paths, start=1):
+        np = work_dir / f"fal_norm_{idx:02d}.mp4"
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-i", str(cp),
+            "-vf", f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1,format=yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "17",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+            str(np),
+        ], check=True)
+        norm_paths.append(np)
+
+    concat_txt = work_dir / "concat.txt"
+    concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in norm_paths) + "\n", encoding="utf-8")
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+        "-c", "copy", str(out_raw_mp4),
+    ], check=True)
+    return out_raw_mp4
+
+
+def build_video_badge_html(episode: dict, handle: str = "") -> str:
+    """Minimal unobtrusive top pill overlay so the live-action house building stays 100% the star."""
     badge = html.escape(episode["badge"])
     handle_html = f'<div class="handle">{html.escape(handle)}</div>' if handle else ""
     return f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><style>
-{base_css()}
-body {{
-  position: relative;
-  background:
-    linear-gradient(180deg,
-      rgba(6, 10, 14, 0.56) 0%,
-      rgba(6, 10, 14, 0.08) 18%,
-      rgba(6, 10, 14, 0.00) 48%,
-      rgba(6, 10, 14, 0.22) 70%,
-      rgba(6, 10, 14, 0.78) 100%);
+* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+html, body {{
+  width: 1080px;
+  height: 1920px;
+  overflow: hidden;
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
 }}
 .top-pill-wrap {{
   position: absolute;
-  top: 215px;
+  top: 200px;
   left: 0;
   right: 0;
   display: flex;
@@ -69,25 +258,24 @@ body {{
 .top-pill {{
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 28px;
+  gap: 11px;
+  padding: 9px 26px;
   border-radius: 999px;
-  background: rgba(10, 14, 18, 0.50);
-  border: 1px solid rgba(244, 211, 148, 0.42);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  background: rgba(10, 14, 18, 0.48);
+  border: 1px solid rgba(244, 211, 148, 0.44);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
 }}
 .dot {{
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: #F4C878;
-  box-shadow: 0 0 10px rgba(244, 200, 120, 0.8);
 }}
 .badge-text {{
   font-family: 'Noto Sans', sans-serif;
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 700;
-  letter-spacing: 3.2px;
+  letter-spacing: 3px;
   color: #F8E2B2;
 }}
 .handle {{
@@ -115,124 +303,53 @@ body {{
 </html>"""
 
 
-def build_beat_html(kicker: str, line: str, step_idx: int, total_steps: int) -> str:
-    """Minimal editorial lower-third card leaving upper 65% of house photography completely open."""
-    kicker_esc = html.escape(kicker)
-    line_esc = html.escape(line)
-    dots_html = "".join(
-        f'<span class="prog-dot {"active" if i == step_idx else ""}"></span>'
-        for i in range(total_steps)
-    )
-    font_size = 38 if len(line) <= 44 else 33
-    return f"""<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><style>
-{base_css()}
-.wrap {{
-  position: absolute;
-  left: 72px;
-  right: 72px;
-  bottom: 355px;
-  display: flex;
-  justify-content: center;
-}}
-.card {{
-  width: 100%;
-  padding: 34px 42px 30px 42px;
-  border-radius: 28px;
-  background: linear-gradient(180deg, rgba(10, 14, 20, 0.68) 0%, rgba(12, 17, 24, 0.58) 100%);
-  border: 1.5px solid rgba(244, 211, 148, 0.36);
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.50);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-}}
-.kicker {{
-  font-family: 'Noto Sans', sans-serif;
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 3.4px;
-  color: #F4C878;
-  margin-bottom: 14px;
-}}
-.headline {{
-  font-family: 'Noto Serif', serif;
-  font-size: {font_size}px;
-  font-weight: 600;
-  line-height: 1.34;
-  color: #FFFDF8;
-  text-shadow: 0 3px 16px rgba(0, 0, 0, 0.85);
-  margin-bottom: 20px;
-}}
-.prog {{
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}}
-.prog-dot {{
-  width: 24px;
-  height: 4px;
-  border-radius: 999px;
-  background: rgba(255, 250, 238, 0.25);
-}}
-.prog-dot.active {{
-  width: 44px;
-  background: #F4C878;
-}}
-</style></head>
-<body>
-  <div class="wrap">
-    <div class="card">
-      <div class="kicker">{kicker_esc}</div>
-      <div class="headline">{line_esc}</div>
-      <div class="prog">{dots_html}</div>
-    </div>
-  </div>
-</body>
-</html>"""
-
-
-def build_house_thumbnail_html(episode: dict, handle: str = "") -> str:
+def build_builder_thumbnail_html(episode: dict, handle: str = "") -> str:
     """
-    Build a magazine-style 1080x1920 Reels cover overlay designed so:
-    - The upper half of Instagram's 1:1 (y: 420–980px) & 3:4 (y: 240–980px) grid shows the
-      actual glowing house architecture completely unobstructed and vibrant!
-    - The sleek frosted title card sits cleanly in the lower half of the 1:1 square
-      (y: 1020–1450px), staying razor-sharp and never clipped on 1:1, 3:4, or 9:16 views.
+    Build a high-impact 1080x1920 Reels cover overlay composited onto the actual generated
+    finished-house reveal frame:
+    - Upper half of Instagram's 1:1 (y: 420–990px) & 3:4 (y: 240–990px) grid shows the
+      actual craftsman & finished house completely unobstructed!
+    - Crisp frosted editorial title band sits cleanly in y: 1030–1450px (inside 1:1 & 3:4 safe zone).
     """
     badge = html.escape(episode["badge"])
     title = html.escape(episode["cover_title"])
     subtitle = html.escape(episode["cover_subtitle"])
-    title_size = 54 if len(episode["cover_title"]) <= 22 else 46
+    title_size = 52 if len(episode["cover_title"]) <= 24 else 44
     handle_html = f'<div class="handle">{html.escape(handle)}</div>' if handle else ""
 
     return f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><style>
-{base_css()}
+* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+html, body {{
+  width: 1080px;
+  height: 1920px;
+  overflow: hidden;
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
+}}
 body {{
   position: relative;
   background:
     linear-gradient(180deg,
-      rgba(6, 10, 14, 0.34) 0%,
+      rgba(6, 10, 14, 0.30) 0%,
       rgba(6, 10, 14, 0.00) 24%,
       rgba(6, 10, 14, 0.00) 50%,
-      rgba(6, 10, 14, 0.54) 72%,
-      rgba(6, 10, 14, 0.82) 100%);
+      rgba(6, 10, 14, 0.56) 72%,
+      rgba(6, 10, 14, 0.84) 100%);
 }}
 .cover-band {{
   position: absolute;
-  left: 64px;
-  right: 64px;
-  top: 1030px;
-  padding: 40px 44px 36px 44px;
+  left: 60px;
+  right: 60px;
+  top: 1025px;
+  padding: 38px 42px 34px 42px;
   border-radius: 34px;
-  background: linear-gradient(180deg, rgba(8, 12, 18, 0.78) 0%, rgba(10, 15, 22, 0.70) 100%);
-  border: 2px solid rgba(244, 211, 148, 0.52);
+  background: linear-gradient(180deg, rgba(8, 12, 18, 0.80) 0%, rgba(10, 15, 22, 0.72) 100%);
+  border: 2px solid rgba(244, 211, 148, 0.56);
   box-shadow:
-    0 24px 64px rgba(0, 0, 0, 0.62),
-    inset 0 0 0 1px rgba(255, 248, 228, 0.10);
+    0 24px 64px rgba(0, 0, 0, 0.65),
+    inset 0 0 0 1px rgba(255, 248, 228, 0.12);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -244,9 +361,9 @@ body {{
   gap: 10px;
   padding: 8px 24px;
   border-radius: 999px;
-  background: rgba(244, 200, 120, 0.16);
-  border: 1.5px solid rgba(244, 211, 148, 0.48);
-  margin-bottom: 20px;
+  background: rgba(244, 200, 120, 0.18);
+  border: 1.5px solid rgba(244, 211, 148, 0.50);
+  margin-bottom: 18px;
 }}
 .badge-dot {{
   width: 7px;
@@ -256,7 +373,7 @@ body {{
 }}
 .badge-label {{
   font-family: 'Noto Sans', sans-serif;
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: 3px;
   color: #F8DFAA;
@@ -266,20 +383,20 @@ body {{
   font-size: {title_size}px;
   font-weight: 700;
   line-height: 1.18;
-  letter-spacing: 0.6px;
+  letter-spacing: 0.5px;
   color: #FFFDF8;
   text-shadow: 0 4px 20px rgba(0, 0, 0, 0.90);
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }}
 .rule {{
   width: 96px;
   height: 2px;
   background: linear-gradient(90deg, transparent, #F4C878, transparent);
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }}
 .subtitle {{
   font-family: 'Noto Sans', sans-serif;
-  font-size: 27px;
+  font-size: 26px;
   font-weight: 500;
   line-height: 1.35;
   color: #F6DFB0;
@@ -302,7 +419,7 @@ body {{
   <div class="cover-band">
     <div class="badge-pill">
       <span class="badge-dot"></span>
-      <span class="badge-label">{badge}</span>
+      <span class="badge-label">{badge} · START TO FINISH</span>
     </div>
     <div class="title">{title}</div>
     <div class="rule"></div>
@@ -313,183 +430,110 @@ body {{
 </html>"""
 
 
-def render_thumbnail_jpg(scene_path: Path, overlay_png: Path, out_jpg: Path):
-    """Composite the 1080x1920 cover overlay over the hero house scene into an Instagram-compliant JPEG."""
+def finalize_reel_and_cover(
+    raw_mp4: Path,
+    episode: dict,
+    work_dir: Path,
+    out_mp4: Path,
+    out_cover_jpg: Path,
+    handle: str = "",
+) -> tuple[float, int]:
+    """
+    Master raw AI live-action video to crisp Instagram Reels 1080x1920 30fps H.264/AAC (-14 LUFS)
+    with a subtle top badge, then extract the finished-house reveal frame and render the JPEG cover.
+    """
+    cards_dir = work_dir / "cards"
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    badge_png = cards_dir / "badge.png"
+    cover_overlay_png = cards_dir / "cover_overlay.png"
+
+    manifest = {
+        "width": WIDTH,
+        "height": HEIGHT,
+        "cards": [
+            {"html": build_video_badge_html(episode, handle), "output": str(badge_png), "omitBackground": True},
+            {"html": build_builder_thumbnail_html(episode, handle), "output": str(cover_overlay_png), "omitBackground": True},
+        ],
+    }
+    manifest_path = work_dir / "render_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    subprocess.run(["node", str(RENDER_SCRIPT), str(manifest_path)], check=True)
+
+    dur = probe_duration(raw_mp4)
+    has_aud = has_audio_stream(raw_mp4)
+    fade_out_st = max(0.0, dur - 0.65)
+
     vf = (
         f"[0:v]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={WIDTH}:{HEIGHT},setsar=1[bg];"
-        f"[bg][1:v]overlay=0:0:format=auto,format=yuvj420p[out]"
+        f"crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1[scaled];"
+        f"[scaled][1:v]overlay=0:0:format=auto,"
+        f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out_st:.3f}:d=0.55,format=yuv420p[vout]"
     )
-    subprocess.run([
+
+    cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-        "-i", str(scene_path),
-        "-i", str(overlay_png),
+        "-i", str(raw_mp4),
+        "-i", str(badge_png),
+    ]
+    if not has_aud:
+        cmd.extend(["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=44100:cl=stereo"])
+        af_map = ["-map", "2:a:0"]
+    else:
+        af_map = [
+            "-map", "0:a:0",
+            "-af", f"aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.35,afade=t=out:st={max(0.0, dur - 0.8):.3f}:d=0.75",
+        ]
+
+    cmd.extend([
         "-filter_complex", vf,
-        "-map", "[out]",
-        "-frames:v", "1",
-        "-q:v", "2",
-        "-update", "1",
-        str(out_jpg),
-    ], check=True)
-
-
-def build_background_video(scene_paths: list[Path], total_duration: float, out_path: Path):
-    """Render smooth 1080x1920 30fps Ken Burns tour across 4 architectural scenes with crossfades."""
-    n = len(scene_paths)
-    xfade_dur = 0.75 if n > 1 else 0.0
-    clip_dur = (total_duration + xfade_dur * (n - 1)) / n + 0.12
-    clip_frames = int(math.ceil(clip_dur * FPS))
-    clip_paths = [out_path.parent / f"scene_{i}.mp4" for i in range(n)]
-
-    def render_scene(idx_and_path):
-        i, sp = idx_and_path
-        # Alternate gentle push-in and pull-out with slight horizontal drift for cinematic motion
-        if i % 2 == 0:
-            z_expr = f"1.0+0.07*on/{clip_frames}"
-            x_expr = f"iw/2-(iw/zoom/2)+10*on/{clip_frames}"
-        else:
-            z_expr = f"1.07-0.07*on/{clip_frames}"
-            x_expr = f"iw/2-(iw/zoom/2)-10*on/{clip_frames}"
-        vf = (
-            f"scale=1200:2134:force_original_aspect_ratio=increase,"
-            f"crop=1200:2134,"
-            f"zoompan=z='{z_expr}':x='{x_expr}':y='ih/2-(ih/zoom/2)':d={clip_frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-            f"setsar=1,format=yuv420p"
-        )
-        subprocess.run([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-            "-i", str(sp), "-vf", vf,
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "14",
-            "-pix_fmt", "yuv420p", "-r", str(FPS),
-            str(clip_paths[i]),
-        ], check=True)
-
-    with ThreadPoolExecutor(max_workers=min(n, 4)) as ex:
-        list(ex.map(render_scene, enumerate(scene_paths)))
-
-    if n == 1:
-        subprocess.run([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-            "-i", str(clip_paths[0]), "-t", f"{total_duration:.3f}",
-            "-c", "copy", str(out_path),
-        ], check=True)
-        return
-
-    inputs = []
-    for cp in clip_paths:
-        inputs.extend(["-i", str(cp)])
-    filters = []
-    prev = "0:v"
-    offset = clip_dur - xfade_dur
-    for i in range(1, n):
-        nxt = f"xf{i}" if i < n - 1 else "bgxf"
-        filters.append(f"[{prev}][{i}:v]xfade=transition=fade:duration={xfade_dur:.2f}:offset={offset:.3f}[{nxt}]")
-        prev = nxt
-        offset += clip_dur - xfade_dur
-    filters.append(f"[bgxf]trim=duration={total_duration:.3f},setpts=PTS-STARTPTS,format=yuv420p[bgout]")
-
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-        *inputs, "-filter_complex", ";".join(filters),
-        "-map", "[bgout]",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "14",
-        "-pix_fmt", "yuv420p", "-r", str(FPS),
-        str(out_path),
-    ], check=True)
-
-
-def render_silent_video(
-    bg_video: Path,
-    scrim_png: Path,
-    card_events: list[dict],
-    total_duration: float,
-    out_video_only: Path,
-):
-    """Composite light scrim + timed editorial beat captions into high-quality H.264 MP4."""
-    inputs = ["-i", str(bg_video), "-i", str(scrim_png)]
-    for ev in card_events:
-        dur = ev["end"] - ev["start"]
-        inputs.extend(["-framerate", str(FPS), "-loop", "1", "-t", f"{dur:.3f}", "-i", str(ev["png"])])
-
-    filters = ["[0:v][1:v]overlay=0:0:format=auto[v0]"]
-    prev = "v0"
-    for i, ev in enumerate(card_events):
-        in_idx = 2 + i
-        start, end = ev["start"], ev["end"]
-        dur = end - start
-        fade_in = min(0.40, dur * 0.22)
-        fade_out = min(0.35, dur * 0.22)
-        fade_out_st = max(0.0, dur - fade_out)
-        ov_label = f"ov{i}"
-        next_v = f"v{i + 1}"
-        filters.append(
-            f"[{in_idx}:v]format=rgba,"
-            f"fade=t=in:st=0:d={fade_in:.3f}:alpha=1,"
-            f"fade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}:alpha=1,"
-            f"setpts=PTS-STARTPTS+{start:.3f}/TB[{ov_label}]"
-        )
-        filters.append(
-            f"[{prev}][{ov_label}]overlay=0:0:enable='between(t,{start:.3f},{end:.3f})':eof_action=pass[{next_v}]"
-        )
-        prev = next_v
-
-    fade_out_v = max(0.0, total_duration - 0.7)
-    filters.append(f"[{prev}]fade=t=in:st=0:d=0.35,fade=t=out:st={fade_out_v:.3f}:d=0.7,format=yuv420p[vfinal]")
-
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-        *inputs,
-        "-filter_complex", ";".join(filters),
-        "-map", "[vfinal]",
-        "-an",
+        "-map", "[vout]",
+        *af_map,
         "-c:v", "libx264", "-preset", "fast", "-crf", "18",
         "-profile:v", "high", "-level", "4.2",
         "-pix_fmt", "yuv420p", "-r", str(FPS),
-        "-t", f"{total_duration:.3f}",
-        str(out_video_only),
-    ], check=True)
-
-
-def mux_with_audio(
-    silent_video: Path,
-    audio_path: Path,
-    audio_start: float,
-    total_duration: float,
-    out_mp4: Path,
-):
-    """Trim cozy ambience audio excerpt, normalize to -14 LUFS with smooth fade-in/out, and mux."""
-    fade_out_st = max(0.0, total_duration - 1.4)
-    af = (
-        f"aresample=44100,aformat=channel_layouts=stereo,"
-        f"loudnorm=I=-14:TP=-1.5:LRA=11,"
-        f"afade=t=in:st=0:d=0.8,"
-        f"afade=t=out:st={fade_out_st:.3f}:d=1.3,"
-        f"atrim=0:{total_duration:.3f}"
-    )
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
-        "-i", str(silent_video),
-        "-ss", f"{audio_start:.2f}", "-t", f"{total_duration + 0.5:.2f}", "-i", str(audio_path),
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy",
-        "-af", af,
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         "-shortest",
         str(out_mp4),
+    ])
+    subprocess.run(cmd, check=True)
+
+    # Extract peak finished-house reveal frame from the live-action video (near the end before fade-out)
+    reveal_ts = max(1.0, dur - 1.35)
+    raw_frame = work_dir / "reveal_frame.png"
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-ss", f"{reveal_ts:.2f}",
+        "-i", str(raw_mp4),
+        "-vf", f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},setsar=1",
+        "-frames:v", "1", "-update", "1",
+        str(raw_frame),
     ], check=True)
+
+    # Composite custom 1080x1920 JPEG cover onto the extracted reveal frame
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-i", str(raw_frame),
+        "-i", str(cover_overlay_png),
+        "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto,format=yuvj420p[out]",
+        "-map", "[out]",
+        "-frames:v", "1", "-q:v", "2", "-update", "1",
+        str(out_cover_jpg),
+    ], check=True)
+
+    thumb_offset_ms = int(round(reveal_ts * 1000))
+    return dur, thumb_offset_ms
 
 
 def write_caption(episode: dict, dest: Path):
-    beats_summary = "\n".join(f"• {line}" for _, line in episode["beats"][:3])
     lines = [
         episode["caption_hook"],
         "",
-        f"🏡 {episode['cover_title'].title()} — {episode['cover_subtitle']}",
-        beats_summary,
+        f"🔨 {episode['cover_title'].title()} — {episode['cover_subtitle']}",
+        f"📍 Location: {episode['location'].capitalize()}",
         "",
-        f"🎧 Sound on: {episode['audio_label']}",
-        "Save this sanctuary for your dream home & rate it 1–10 below ✨",
+        "Watch start to finish with sound ON for pure bushcraft & woodworking ASMR 🎧🔥",
+        "Would you live in a house you built yourself? Rate this build 1–10 below 👇",
         "",
         episode["hashtags"],
     ]
@@ -497,88 +541,90 @@ def write_caption(episode: dict, dest: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate 15–19s Living House Tour Reels with custom JPEG thumbnail")
+    parser = argparse.ArgumentParser(description="Generate live-action solo house-building Reel + custom JPEG thumbnail")
     parser.add_argument("--episode-json", required=True, help="Path to episode JSON file")
-    parser.add_argument("--duration", type=float, default=17.0, help="Total reel duration in seconds (14–20)")
-    parser.add_argument("--audio-start", type=float, default=3.0, help="Start offset inside ambience MP3")
+    parser.add_argument("--provider", choices=["auto", "gemini", "fal"], default="auto", help="AI video provider")
+    parser.add_argument("--duration", type=int, default=15, help="Target clip duration for Gemini Omni (3–15s)")
+    parser.add_argument("--resolution", choices=["720p", "1080p"], default=os.environ.get("HOUSE_VIDEO_RESOLUTION", "720p"))
     parser.add_argument("--handle", type=str, default="", help="Optional Instagram @handle watermark")
     parser.add_argument("--output-name", type=str, default="", help="Custom output base name")
+    parser.add_argument("--input-video", type=str, default="", help="Optional existing MP4 to test mastering & thumbnail locally without calling AI API")
     args = parser.parse_args()
 
-    if not (12.0 <= args.duration <= 22.0):
-        raise ValueError("Duration must be between 12 and 22 seconds.")
-
     episode = json.loads(Path(args.episode_json).read_text(encoding="utf-8"))
-    total_dur = args.duration
-    slug = args.output_name or f"{episode['slug']}_{int(round(total_dur))}s"
-
+    slug = args.output_name or episode["slug"]
     work_dir = CACHE_DIR / "work" / slug
-    cards_dir = work_dir / "cards"
-    cards_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    scrim_png = cards_dir / "scrim.png"
-    thumb_overlay_png = cards_dir / "cover_overlay.png"
-    beats = episode["beats"]
-    beat_pngs = [cards_dir / f"beat_{i + 1:02d}.png" for i in range(len(beats))]
+    raw_mp4 = work_dir / "ai_raw.mp4"
+    if args.input_video:
+        raw_mp4 = Path(args.input_video)
+        if not raw_mp4.exists():
+            raise FileNotFoundError(raw_mp4)
+        print(f"Using local input video for mastering test: {raw_mp4}")
+    else:
+        provider = args.provider
+        if provider == "auto":
+            if os.environ.get("GEMINI_API_KEY", "").strip():
+                provider = "gemini"
+            elif os.environ.get("FAL_KEY", "").strip():
+                provider = "fal"
+            else:
+                raise RuntimeError(
+                    "Missing AI video API key! Add GEMINI_API_KEY (recommended — Google Gemini Omni 1.2 Flash) "
+                    "or FAL_KEY (fal.ai Veo 3 Fast) in GitHub Secrets."
+                )
 
-    cards = [
-        {"html": build_scrim_html(episode, args.handle), "output": str(scrim_png), "omitBackground": True},
-        {"html": build_house_thumbnail_html(episode, args.handle), "output": str(thumb_overlay_png), "omitBackground": True},
-    ]
-    for i, (kicker, line) in enumerate(beats):
-        cards.append({
-            "html": build_beat_html(kicker, line, i, len(beats)),
-            "output": str(beat_pngs[i]),
-            "omitBackground": True,
-        })
-
-    manifest = {"width": WIDTH, "height": HEIGHT, "cards": cards}
-    manifest_path = work_dir / "render_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-
-    print(f"Rendering House Tour cards & cover overlay ({total_dur:.1f}s) via Chromium...")
-    subprocess.run(["node", str(RENDER_SCRIPT), str(manifest_path)], check=True)
-
-    scene_paths = [Path(p) for p in episode["scene_paths"]]
-    for sp in scene_paths:
-        if not sp.exists():
-            raise FileNotFoundError(f"Scene image missing: {sp}")
-
-    bg_video = work_dir / "background.mp4"
-    print(f"Rendering smooth Ken Burns tour ({len(scene_paths)} scenes)...")
-    build_background_video(scene_paths, total_dur, bg_video)
-
-    # Space the 4 editorial captions evenly across the 4 scenes
-    seg_dur = total_dur / len(beats)
-    card_events = []
-    for i, png in enumerate(beat_pngs):
-        st = round(max(0.25, i * seg_dur + 0.15), 2)
-        en = round(min(total_dur - 0.25, (i + 1) * seg_dur - 0.15), 2)
-        card_events.append({"png": png, "start": st, "end": en})
-
-    silent_video = work_dir / "video_silent.mp4"
-    print("Compositing Living House video track...")
-    render_silent_video(bg_video, scrim_png, card_events, total_dur, silent_video)
+        if provider == "gemini":
+            model = os.environ.get("GEMINI_VIDEO_MODEL", "gemini-omni-1.2-flash").strip()
+            generate_via_gemini_omni(
+                prompt=episode["omni_prompt"],
+                out_raw_mp4=raw_mp4,
+                duration_sec=args.duration,
+                resolution=args.resolution,
+                model=model,
+            )
+        else:
+            fal_model = os.environ.get("FAL_VIDEO_MODEL", "fal-ai/veo3/fast").strip()
+            generate_via_fal_veo3(
+                stage_prompts=episode["fal_stage_prompts"],
+                work_dir=work_dir,
+                out_raw_mp4=raw_mp4,
+                model=fal_model,
+                clip_duration="6s",
+                resolution=args.resolution,
+            )
 
     out_mp4 = OUTPUT_DIR / f"{slug}.mp4"
-    audio_path = Path(episode["audio_file"])
-    print(f"Muxing cozy ambience ({audio_path.name}) -> {out_mp4}")
-    mux_with_audio(silent_video, audio_path, args.audio_start, total_dur, out_mp4)
+    out_cover_jpg = OUTPUT_DIR / f"{slug}_cover.jpg"
+    out_caption = OUTPUT_DIR / f"{slug}_caption.txt"
 
-    caption_path = OUTPUT_DIR / f"{slug}_caption.txt"
-    write_caption(episode, caption_path)
+    print("Mastering live-action Reel and generating custom 1080x1920 JPEG cover from reveal frame...")
+    final_dur, thumb_offset_ms = finalize_reel_and_cover(
+        raw_mp4=raw_mp4,
+        episode=episode,
+        work_dir=work_dir,
+        out_mp4=out_mp4,
+        out_cover_jpg=out_cover_jpg,
+        handle=args.handle,
+    )
+    write_caption(episode, out_caption)
 
-    cover_path = OUTPUT_DIR / f"{slug}_cover.jpg"
-    print(f"Rendering custom 1080x1920 JPEG cover thumbnail -> {cover_path}")
-    render_thumbnail_jpg(scene_paths[0], thumb_overlay_png, cover_path)
-    thumb_offset_ms = int(round((seg_dur * 0.5) * 1000))
+    meta = {
+        "video": str(out_mp4),
+        "cover": str(out_cover_jpg),
+        "caption": str(out_caption),
+        "duration": round(final_dur, 2),
+        "thumb_offset_ms": thumb_offset_ms,
+    }
+    (work_dir / "build_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     print("\nDONE!")
-    print(f"Reel MP4    : {out_mp4}")
-    print(f"Cover JPG   : {cover_path}")
+    print(f"Reel MP4    : {out_mp4} ({final_dur:.1f}s)")
+    print(f"Cover JPG   : {out_cover_jpg}")
     print(f"Thumb Offset: {thumb_offset_ms} ms")
-    print(f"Caption     : {caption_path}")
+    print(f"Caption     : {out_caption}")
 
 
 if __name__ == "__main__":
