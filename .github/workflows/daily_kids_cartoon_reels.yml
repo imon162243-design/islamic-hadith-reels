@@ -1,18 +1,16 @@
-name: Daily Islamic Kids Cartoons (5/day)
+name: Daily Islamic Kids Cartoons (3/day)
 
 on:
   schedule:
-    # 5 Bengali Islamic kids cartoon Reels per day with English subtitles (BST = UTC+6)
-    - cron: '0 3 * * *'     # 9:00 AM BST
-    - cron: '0 6 * * *'     # 12:00 PM BST
-    - cron: '0 9 * * *'     # 3:00 PM BST
-    - cron: '0 12 * * *'    # 6:00 PM BST
-    - cron: '0 15 * * *'    # 9:00 PM BST
+    # 3 Bengali Islamic kids animated cartoon Reels per day with English subtitles (BST = UTC+6)
+    - cron: '0 3 * * *'     # 9:00 AM BST (Morning)
+    - cron: '0 8 * * *'     # 2:00 PM BST (Afternoon)
+    - cron: '0 13 * * *'    # 7:00 PM BST (Evening)
 
   workflow_dispatch:
     inputs:
       count:
-        description: 'Number of cartoon reels to generate in this run (1–5)'
+        description: 'Number of cartoon reels to generate in this run (1–3)'
         required: false
         default: '1'
       dry_run:
