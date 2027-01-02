@@ -195,9 +195,10 @@ def get_access_token(
     except YouTubeAPIError as e:
         if "invalid_grant" in str(e):
             raise YouTubeAPIError(
-                "YouTube OAuth refresh token was rejected (invalid_grant). "
-                "Make sure your Google Cloud OAuth Consent Screen is Published ('In Production') "
-                "so tokens don't expire after 7 days, then generate a fresh YOUTUBE_REFRESH_TOKEN.",
+                f"YouTube OAuth refresh token was rejected ({e}). "
+                "Common causes: (1) Access token (ya29...) or auth code (4/...) was saved instead of Refresh token (1//...), "
+                "(2) 'Use your own OAuth credentials' wasn't checked in OAuth Playground gear icon, or "
+                "(3) OAuth Consent Screen is still in Testing mode.",
                 status_code=e.status_code,
             ) from e
         raise
