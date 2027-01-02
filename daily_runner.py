@@ -17,6 +17,7 @@ from pathlib import Path
 
 from hadith_pool import load_posted_state, pick_next_hadith, save_posted_state
 from instagram_uploader import upload_reel, upload_via_webhook
+from youtube_uploader import upload_youtube_short, youtube_credentials_configured
 
 BASE_DIR = Path(__file__).resolve().parent
 SCENES_DIR = BASE_DIR / "assets" / "scenes"
@@ -93,50 +94,94 @@ def run_one(index: int, dry_run: bool, handle: str) -> dict:
         "thumb_offset_ms": thumb_offset_ms,
         "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "media_id": None,
+        "youtube_id": None,
+        "youtube_url": None,
         "dry_run": dry_run,
     }
 
     if dry_run:
-        print(f"[DRY RUN] Skipping Instagram upload for {video_path.name} (cover: {cover_path.name})")
+        print(f"[DRY RUN] Skipping Instagram & YouTube upload for {video_path.name} (cover: {cover_path.name})")
         return record
 
-    webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
-    if webhook_url:
-        res = upload_via_webhook(
-            video_path=video_path,
-            caption=caption,
-            webhook_url=webhook_url,
-            hadith_id=hadith["id"],
-            source=hadith["source_en"],
-            cover_path=cover_path,
-            thumb_offset_ms=thumb_offset_ms,
-        )
-    else:
-        res = upload_reel(
-            video_path=video_path,
-            caption=caption,
-            audio_name="Islamic Background Tune",
-            cover_path=cover_path,
-            thumb_offset_ms=thumb_offset_ms,
-        )
-    record["media_id"] = res.get("media_id")
-    record["container_id"] = res.get("container_id")
-    if res.get("cover_url"):
-        record["cover_url"] = res["cover_url"]
+    ig_configured = bool(os.environ.get("MAKE_WEBHOOK_URL", "").strip() or os.environ.get("IG_ACCESS_TOKEN", "").strip())
+    if ig_configured:
+        webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+        if webhook_url:
+            res = upload_via_webhook(
+                video_path=video_path,
+                caption=caption,
+                webhook_url=webhook_url,
+                hadith_id=hadith["id"],
+                source=hadith["source_en"],
+                cover_path=cover_path,
+                thumb_offset_ms=thumb_offset_ms,
+            )
+        else:
+            res = upload_reel(
+                video_path=video_path,
+                caption=caption,
+                audio_name="Islamic Background Tune",
+                cover_path=cover_path,
+                thumb_offset_ms=thumb_offset_ms,
+            )
+        record["media_id"] = res.get("media_id")
+        record["container_id"] = res.get("container_id")
+        if res.get("cover_url"):
+            record["cover_url"] = res["cover_url"]
 
-    state.setdefault("posted", []).append({
+    if youtube_credentials_configured():
+        yt_title = f"{hadith['topic_bn']} | {hadith['source_en']} #Hadith #Shorts"
+        yt_tags = [
+            "Hadith",
+            "SahihBukhari",
+            "IslamicShorts",
+            "BanglaHadith",
+            "IslamicReminder",
+            "Shorts",
+            "IslamicTune",
+            "BanglaIslamic",
+            "Deen",
+            "Sunnah",
+        ]
+        try:
+            yt_res = upload_youtube_short(
+                video_path=video_path,
+                title=yt_title,
+                description=caption,
+                tags=yt_tags,
+                category_id="27",
+                made_for_kids=False,
+                cover_path=cover_path,
+                default_language="bn",
+            )
+            record["youtube_id"] = yt_res.get("youtube_id")
+            record["youtube_url"] = yt_res.get("youtube_url")
+            record["youtube_thumbnail_set"] = yt_res.get("thumbnail_set")
+        except Exception as exc:
+            record["youtube_error"] = str(exc)
+            print(f"::warning::YouTube Short upload failed for {hadith['id']}: {exc}")
+            if not ig_configured or os.environ.get("YOUTUBE_STRICT", "").lower() == "true":
+                raise
+    else:
+        print("[YouTube] Skipped — set YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REFRESH_TOKEN in GitHub Secrets to enable YouTube Shorts upload.")
+
+    state_entry = {
         "id": hadith["id"],
         "source": hadith["source_en"],
         "published_at": record["published_at"],
         "media_id": record["media_id"],
-    })
+    }
+    if record.get("youtube_id"):
+        state_entry["youtube_id"] = record["youtube_id"]
+        state_entry["youtube_url"] = record["youtube_url"]
+    state.setdefault("posted", []).append(state_entry)
     save_posted_state(state)
-    print(f"Saved state for {hadith['id']} (Media ID: {record['media_id']})")
+    print(f"Saved state for {hadith['id']} (IG Media ID: {record['media_id']} | YouTube ID: {record['youtube_id']})")
     return record
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Daily Hadith Reel generator & Instagram publisher")
+    parser = argparse.ArgumentParser(description="Daily Hadith Reel generator & Instagram + YouTube Shorts publisher")
     parser.add_argument("--count", type=int, default=1, help="Number of reels to produce in this run (default: 1)")
     parser.add_argument("--delay-sec", type=int, default=45, help="Delay between uploads when count > 1")
     parser.add_argument("--dry-run", action="store_true", help="Render reels without publishing or modifying state")
@@ -146,8 +191,10 @@ def main():
     state = load_posted_state()
     base_idx = len(state.get("posted", []))
 
-    if not args.dry_run and not os.environ.get("MAKE_WEBHOOK_URL") and not os.environ.get("IG_ACCESS_TOKEN"):
-        print("ERROR: Set MAKE_WEBHOOK_URL (recommended) or IG_ACCESS_TOKEN in GitHub Secrets for live upload.")
+    has_ig = bool(os.environ.get("MAKE_WEBHOOK_URL") or os.environ.get("IG_ACCESS_TOKEN"))
+    has_yt = youtube_credentials_configured()
+    if not args.dry_run and not has_ig and not has_yt:
+        print("ERROR: Set IG_ACCESS_TOKEN / MAKE_WEBHOOK_URL and/or YOUTUBE_* secrets in GitHub Secrets for live upload.")
         print("Tip: Run with --dry-run to test rendering without credentials.")
         sys.exit(1)
 

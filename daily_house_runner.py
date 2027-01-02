@@ -24,6 +24,7 @@ from house_pool import (
     save_posted_state,
 )
 from instagram_uploader import upload_reel, upload_via_webhook
+from youtube_uploader import upload_youtube_short, youtube_credentials_configured
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output" / "houses"
@@ -101,11 +102,13 @@ def run_one(
         "thumb_offset_ms": thumb_offset_ms,
         "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "media_id": None,
+        "youtube_id": None,
+        "youtube_url": None,
         "dry_run": dry_run,
     }
 
     if dry_run:
-        print(f"[DRY RUN] Skipping Instagram upload for {video_path.name} (cover: {cover_path.name})")
+        print(f"[DRY RUN] Skipping Instagram & YouTube upload for {video_path.name} (cover: {cover_path.name})")
         return record
 
     audio_label = (
@@ -114,45 +117,86 @@ def run_one(
         else "Solo Bushcraft & Woodworking ASMR"
     )
 
-    webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
-    if webhook_url:
-        res = upload_via_webhook(
-            video_path=video_path,
-            caption=caption,
-            webhook_url=webhook_url,
-            hadith_id=episode["id"],
-            source=episode["cover_title"],
-            cover_path=cover_path,
-            thumb_offset_ms=thumb_offset_ms,
-        )
+    ig_configured = bool(os.environ.get("MAKE_WEBHOOK_URL", "").strip() or os.environ.get("IG_ACCESS_TOKEN", "").strip())
+    if ig_configured:
+        webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+        if webhook_url:
+            res = upload_via_webhook(
+                video_path=video_path,
+                caption=caption,
+                webhook_url=webhook_url,
+                hadith_id=episode["id"],
+                source=episode["cover_title"],
+                cover_path=cover_path,
+                thumb_offset_ms=thumb_offset_ms,
+            )
+        else:
+            res = upload_reel(
+                video_path=video_path,
+                caption=caption,
+                audio_name=audio_label,
+                cover_path=cover_path,
+                thumb_offset_ms=thumb_offset_ms,
+            )
+        record["media_id"] = res.get("media_id")
+        record["container_id"] = res.get("container_id")
+        if res.get("cover_url"):
+            record["cover_url"] = res["cover_url"]
+
+    if youtube_credentials_configured():
+        yt_title = f"{episode['cover_title']} — {episode['cover_subtitle']} #Shorts"
+        yt_tags = [
+            "SoloBuild",
+            "Bushcraft",
+            "HouseBuilding",
+            "OffGrid",
+            "Treehouse",
+            "ForestCabin",
+            "UndergroundHouse",
+            "PrimitiveBuilding",
+            "ASMR",
+            "Shorts",
+        ]
+        try:
+            yt_res = upload_youtube_short(
+                video_path=video_path,
+                title=yt_title,
+                description=caption,
+                tags=yt_tags,
+                category_id="26",
+                made_for_kids=False,
+                cover_path=cover_path,
+                default_language="en",
+            )
+            record["youtube_id"] = yt_res.get("youtube_id")
+            record["youtube_url"] = yt_res.get("youtube_url")
+            record["youtube_thumbnail_set"] = yt_res.get("thumbnail_set")
+        except Exception as exc:
+            record["youtube_error"] = str(exc)
+            print(f"::warning::YouTube Short upload failed for {episode['id']}: {exc}")
+            if not ig_configured or os.environ.get("YOUTUBE_STRICT", "").lower() == "true":
+                raise
     else:
-        res = upload_reel(
-            video_path=video_path,
-            caption=caption,
-            audio_name=audio_label,
-            cover_path=cover_path,
-            thumb_offset_ms=thumb_offset_ms,
-        )
+        print("[YouTube] Skipped — set YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REFRESH_TOKEN in GitHub Secrets to enable YouTube Shorts upload.")
 
-    record["media_id"] = res.get("media_id")
-    record["container_id"] = res.get("container_id")
-    if res.get("cover_url"):
-        record["cover_url"] = res["cover_url"]
-
-    state.setdefault("posted", []).append({
+    state_entry = {
         "id": episode["id"],
         "category": episode["category"],
         "title": episode["cover_title"],
         "published_at": record["published_at"],
         "media_id": record["media_id"],
-    })
+    }
+    if record.get("youtube_id"):
+        state_entry["youtube_id"] = record["youtube_id"]
+        state_entry["youtube_url"] = record["youtube_url"]
+    state.setdefault("posted", []).append(state_entry)
     save_posted_state(state)
-    print(f"Saved state for {episode['id']} (Media ID: {record['media_id']})")
+    print(f"Saved state for {episode['id']} (IG Media ID: {record['media_id']} | YouTube ID: {record['youtube_id']})")
     return record
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Daily Solo House-Builder Reel generator & Instagram publisher")
+    parser = argparse.ArgumentParser(description="Daily Solo House-Builder Reel generator & Instagram + YouTube Shorts publisher")
     parser.add_argument("--count", type=int, default=1, help="Number of builder reels to produce in this run")
     parser.add_argument(
         "--category",
@@ -173,8 +217,10 @@ def main():
         print("ERROR: Set GEMINI_API_KEY (recommended — Gemini Omni 1.2 Flash) or FAL_KEY (fal.ai Veo 3 Fast) in GitHub Secrets.")
         sys.exit(1)
 
-    if not args.dry_run and not os.environ.get("MAKE_WEBHOOK_URL") and not os.environ.get("IG_ACCESS_TOKEN"):
-        print("ERROR: Set IG_ACCESS_TOKEN (or MAKE_WEBHOOK_URL) in GitHub Secrets for live Instagram upload.")
+    has_ig = bool(os.environ.get("MAKE_WEBHOOK_URL") or os.environ.get("IG_ACCESS_TOKEN"))
+    has_yt = youtube_credentials_configured()
+    if not args.dry_run and not has_ig and not has_yt:
+        print("ERROR: Set IG_ACCESS_TOKEN / MAKE_WEBHOOK_URL and/or YOUTUBE_* secrets in GitHub Secrets for live upload.")
         sys.exit(1)
 
     state = load_posted_state()

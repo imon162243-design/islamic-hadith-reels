@@ -18,6 +18,7 @@ from pathlib import Path
 
 from instagram_uploader import upload_reel, upload_via_webhook
 from kids_cartoon_pool import load_posted_state, pick_next_episode, save_posted_state
+from youtube_uploader import upload_youtube_short, youtube_credentials_configured
 
 BASE_DIR = Path(__file__).resolve().parent
 AUDIO_DIR = BASE_DIR / "assets" / "audio"
@@ -79,60 +80,106 @@ def run_one(index: int, dry_run: bool, handle: str) -> dict:
         "thumb_offset_ms": thumb_offset_ms,
         "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "media_id": None,
+        "youtube_id": None,
+        "youtube_url": None,
         "dry_run": dry_run,
     }
 
     if dry_run:
-        print(f"[DRY RUN] Skipping Instagram upload for {video_path.name} (cover: {cover_path.name})")
+        print(f"[DRY RUN] Skipping Instagram & YouTube upload for {video_path.name} (cover: {cover_path.name})")
         return record
 
-    webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
-    if webhook_url:
-        res = upload_via_webhook(
-            video_path=video_path,
-            caption=caption,
-            webhook_url=webhook_url,
-            hadith_id=episode["id"],
-            source=episode["title_en"],
-            cover_path=cover_path,
-            thumb_offset_ms=thumb_offset_ms,
-        )
+    ig_configured = bool(os.environ.get("MAKE_WEBHOOK_URL", "").strip() or os.environ.get("IG_ACCESS_TOKEN", "").strip())
+    if ig_configured:
+        webhook_url = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+        if webhook_url:
+            res = upload_via_webhook(
+                video_path=video_path,
+                caption=caption,
+                webhook_url=webhook_url,
+                hadith_id=episode["id"],
+                source=episode["title_en"],
+                cover_path=cover_path,
+                thumb_offset_ms=thumb_offset_ms,
+            )
+        else:
+            res = upload_reel(
+                video_path=video_path,
+                caption=caption,
+                audio_name="Bengali Islamic Kids Cartoon",
+                cover_path=cover_path,
+                thumb_offset_ms=thumb_offset_ms,
+            )
+        record["media_id"] = res.get("media_id")
+        record["container_id"] = res.get("container_id")
+        if res.get("cover_url"):
+            record["cover_url"] = res["cover_url"]
+
+    if youtube_credentials_configured():
+        yt_title = f"{episode['title_bn']} | {episode['title_en']} #Shorts"
+        yt_tags = [
+            "IslamicKidsCartoon",
+            "BanglaCartoon",
+            "MuslimKids",
+            "KidsDua",
+            "BanglaIslamicCartoon",
+            "IslamicShorts",
+            "Shorts",
+            "KidsLearning",
+            "ZaydAndAmina",
+            "BanglaIslamic",
+        ]
+        try:
+            yt_res = upload_youtube_short(
+                video_path=video_path,
+                title=yt_title,
+                description=caption,
+                tags=yt_tags,
+                category_id="27",
+                made_for_kids=True,
+                cover_path=cover_path,
+                default_language="bn",
+                default_audio_language="bn",
+            )
+            record["youtube_id"] = yt_res.get("youtube_id")
+            record["youtube_url"] = yt_res.get("youtube_url")
+            record["youtube_thumbnail_set"] = yt_res.get("thumbnail_set")
+        except Exception as exc:
+            record["youtube_error"] = str(exc)
+            print(f"::warning::YouTube Short upload failed for {episode['id']}: {exc}")
+            if not ig_configured or os.environ.get("YOUTUBE_STRICT", "").lower() == "true":
+                raise
     else:
-        res = upload_reel(
-            video_path=video_path,
-            caption=caption,
-            audio_name="Bengali Islamic Kids Cartoon",
-            cover_path=cover_path,
-            thumb_offset_ms=thumb_offset_ms,
-        )
+        print("[YouTube] Skipped — set YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REFRESH_TOKEN in GitHub Secrets to enable YouTube Shorts upload.")
 
-    record["media_id"] = res.get("media_id")
-    record["container_id"] = res.get("container_id")
-    if res.get("cover_url"):
-        record["cover_url"] = res["cover_url"]
-
-    state.setdefault("posted", []).append({
+    state_entry = {
         "id": episode["id"],
         "title_bn": episode["title_bn"],
         "title_en": episode["title_en"],
         "published_at": record["published_at"],
         "media_id": record["media_id"],
-    })
+    }
+    if record.get("youtube_id"):
+        state_entry["youtube_id"] = record["youtube_id"]
+        state_entry["youtube_url"] = record["youtube_url"]
+    state.setdefault("posted", []).append(state_entry)
     save_posted_state(state)
-    print(f"Saved state for {episode['id']} (Media ID: {record['media_id']})")
+    print(f"Saved state for {episode['id']} (IG Media ID: {record['media_id']} | YouTube ID: {record['youtube_id']})")
     return record
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Daily Bengali Islamic Kids Cartoon generator & Instagram publisher")
+    parser = argparse.ArgumentParser(description="Daily Bengali Islamic Kids Cartoon generator & Instagram + YouTube Shorts publisher")
     parser.add_argument("--count", type=int, default=1, help="Number of cartoon reels to produce in this run (default: 1)")
     parser.add_argument("--delay-sec", type=int, default=45, help="Delay between uploads when count > 1")
     parser.add_argument("--dry-run", action="store_true", help="Render cartoons without publishing or modifying state")
     parser.add_argument("--handle", type=str, default=os.environ.get("IG_HANDLE", ""), help="Optional @handle watermark")
     args = parser.parse_args()
 
-    if not args.dry_run and not os.environ.get("MAKE_WEBHOOK_URL") and not os.environ.get("IG_ACCESS_TOKEN"):
-        print("ERROR: Set IG_ACCESS_TOKEN (or MAKE_WEBHOOK_URL) in GitHub Secrets for live Instagram upload.")
+    has_ig = bool(os.environ.get("MAKE_WEBHOOK_URL") or os.environ.get("IG_ACCESS_TOKEN"))
+    has_yt = youtube_credentials_configured()
+    if not args.dry_run and not has_ig and not has_yt:
+        print("ERROR: Set IG_ACCESS_TOKEN / MAKE_WEBHOOK_URL and/or YOUTUBE_* secrets in GitHub Secrets for live upload.")
         sys.exit(1)
 
     state = load_posted_state()
